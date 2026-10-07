@@ -14,7 +14,8 @@ import json, os, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 with open(os.environ['CALLS'], 'a') as f:
-    f.write(json.dumps({'cwd': os.getcwd(), 'args': args}) + '\n')
+    f.write(json.dumps({'cwd': os.getcwd(), 'args': args,
+                        'parallel_limit': os.environ.get('COMPOSE_PARALLEL_LIMIT')}) + '\n')
 mode = os.environ.get('MODE', '')
 if args == ['info']:
     if mode == 'hold': time.sleep(2)
@@ -137,6 +138,52 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(self.run_updater(MODE='retry').returncode, 0)
         self.assertEqual(len(self.calls(('compose', 'pull'))), 2)
         self.assertEqual(len(self.calls(('compose', 'up'))), 1)
+
+    def test_compose_parallel_limit_defaults_to_one_and_is_exported(self):
+        result = self.run_updater()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for call in self.calls(('compose',)):
+            self.assertEqual(call['parallel_limit'], '1')
+
+    def test_compose_parallel_limit_from_config_is_exported(self):
+        (self.root / '.env').write_text('COMPOSE_PARALLEL_LIMIT=2\n')
+        result = self.run_updater()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for call in self.calls(('compose',)):
+            self.assertEqual(call['parallel_limit'], '2')
+
+    def test_caller_parallel_limit_overrides_config(self):
+        (self.root / '.env').write_text('export COMPOSE_PARALLEL_LIMIT=1\n')
+        result = self.run_updater(COMPOSE_PARALLEL_LIMIT='4')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for call in self.calls(('compose',)):
+            self.assertEqual(call['parallel_limit'], '4')
+
+    def test_invalid_parallel_limit_fails_before_docker(self):
+        for value in ('0', '-1', '01', 'abc', '1.5', '1000000000'):
+            with self.subTest(value=value):
+                result = self.run_updater(COMPOSE_PARALLEL_LIMIT=value)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('COMPOSE_PARALLEL_LIMIT', result.stderr)
+                self.assertFalse(self.calls())
+
+    def test_pull_retry_delay_defaults_to_sixty_seconds(self):
+        self.env.pop('PULL_RETRY_DELAY')
+        bindir = self.root / 'bin'
+        bindir.mkdir()
+        sleep = bindir / 'sleep'
+        sleep.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS.sleep"\n')
+        sleep.chmod(0o755)
+        result = self.run_updater(MODE='pull_fail', PATH=f"{bindir}:{self.env['PATH']}")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(len(self.calls(('compose', 'pull'))), 3)
+        self.assertEqual((self.root / 'calls.sleep').read_text().splitlines(), ['60', '60'])
+
+    def test_zero_retry_delay_overrides_config(self):
+        (self.root / '.env').write_text('PULL_RETRY_DELAY=60\n')
+        result = self.run_updater(MODE='retry')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.calls(('compose', 'pull'))), 2)
 
     def test_status_failure_is_nonzero(self):
         self.assertEqual(self.run_updater(MODE='ps_fail').returncode, 1)
@@ -463,7 +510,7 @@ class UpdaterTests(unittest.TestCase):
     def test_version_flag(self):
         result = self.run_updater(args=['--version'])
         self.assertEqual(result.returncode, 0)
-        self.assertIn('container-updater 1.0.0', result.stdout)
+        self.assertIn('container-updater 1.0.1', result.stdout)
 
     def test_self_update_boolean_setting_validated(self):
         result = self.run_updater(SELF_UPDATE='invalid')

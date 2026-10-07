@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 
 SOURCE="${BASH_SOURCE[0]}"
 while [ -h "$SOURCE" ]; do
@@ -13,7 +13,7 @@ SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 SCRIPT_PATH="$(cd -P "$(dirname "$SOURCE")" && pwd)/$(basename "$SOURCE")"
 # Explicit caller settings take precedence over the trusted shell config file.
 CONFIG_KEYS=(BASE_DIR LOG_FILE DRY_RUN PRUNE_IMAGES LOCK_FILE VERBOSE AUTOSTART
-    AUTOSTART_RETRY_DELAY PULL_RETRIES PULL_RETRY_DELAY LOG_MAX_SIZE_KB
+    AUTOSTART_RETRY_DELAY PULL_RETRIES PULL_RETRY_DELAY COMPOSE_PARALLEL_LIMIT LOG_MAX_SIZE_KB
     EXCLUDE_DIRS DOCKER_BIN NOTIFY_FAILURE_WEBHOOK WAIT_TIMEOUT
     COMPOSE_WAIT_TIMEOUT RUN_HOOKS NOTIFY_SUCCESS_WEBHOOK
     STACK_TIMEOUT LOCK_STALE_SECONDS
@@ -303,7 +303,8 @@ VERBOSE="${VERBOSE:-true}"
 AUTOSTART="${AUTOSTART:-false}"
 AUTOSTART_RETRY_DELAY="${AUTOSTART_RETRY_DELAY:-10}"
 PULL_RETRIES="${PULL_RETRIES:-3}"
-PULL_RETRY_DELAY="${PULL_RETRY_DELAY:-5}"
+PULL_RETRY_DELAY="${PULL_RETRY_DELAY:-60}"
+COMPOSE_PARALLEL_LIMIT="${COMPOSE_PARALLEL_LIMIT:-1}"
 LOG_MAX_SIZE_KB="${LOG_MAX_SIZE_KB:-0}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-300}"
 STACK_TIMEOUT="${STACK_TIMEOUT:-1800}"
@@ -327,6 +328,12 @@ if (( PULL_RETRIES == 0 || WAIT_TIMEOUT == 0 )); then
     echo "[FATAL] PULL_RETRIES and WAIT_TIMEOUT must be positive" >&2
     exit 1
 fi
+if [[ ! $COMPOSE_PARALLEL_LIMIT =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "[FATAL] COMPOSE_PARALLEL_LIMIT must be a positive integer (at most 9 digits)" >&2
+    exit 1
+fi
+# Compose reads this from its environment, including when loaded from .env.
+export COMPOSE_PARALLEL_LIMIT
 # Expand PATH with common candidate directories if missing (critical for Synology DSM Task Scheduler)
 for extra_path in /usr/local/bin /usr/syno/bin /var/packages/ContainerManager/target/usr/bin /var/packages/Docker/target/usr/bin /snap/bin; do
     if [ -d "$extra_path" ] && [[ ":$PATH:" != *":$extra_path:"* ]]; then

@@ -51,7 +51,8 @@ A `.updaterignore` file inside a stack directory excludes it from updates and au
 | `AUTOSTART` | `false` | Recover explicitly labelled exited containers in included stacks |
 | `AUTOSTART_RETRY_DELAY` | `10` | Seconds before one retry of failed starts |
 | `PULL_RETRIES` | `3` | Maximum pull attempts, at least 1 |
-| `PULL_RETRY_DELAY` | `5` | Seconds between failed pull attempts |
+| `PULL_RETRY_DELAY` | `60` | Seconds between failed pull attempts; `0` disables the delay |
+| `COMPOSE_PARALLEL_LIMIT` | `1` | Positive concurrency limit exported to Compose; `1` serializes Compose operations |
 | `WAIT_TIMEOUT` | `300` | Maximum seconds for Compose's running/healthy wait, at least 1 |
 | `STACK_TIMEOUT` | `1800` | Hard cap in seconds on each stack's Docker calls (pull / up / inspect / start); `0` disables |
 | `LOCK_STALE_SECONDS` | `0` | Log the lock's age when a competing run has held it this long; `0` disables |
@@ -61,9 +62,11 @@ A `.updaterignore` file inside a stack directory excludes it from updates and au
 | `RUN_HOOKS` | `true` | Run trusted pre/post-update scripts |
 | `COMPOSE_WAIT_TIMEOUT` | unset | Legacy alias used when `WAIT_TIMEOUT` is unset |
 
-Booleans accept exactly `true` or `false`. `--wait-timeout 0` or a zero timeout setting selects the bounded 300-second default. Numeric settings accept nonnegative integers of up to nine digits, with no leading zeros. Dry runs still create logs and acquire locks, and may rotate an existing log.
+Booleans accept exactly `true` or `false`. `--wait-timeout 0` or a zero timeout setting selects the bounded 300-second default. Numeric settings accept nonnegative integers of up to nine digits, with no leading zeros; `COMPOSE_PARALLEL_LIMIT` must be positive. Dry runs still create logs and acquire locks, and may rotate an existing log.
 
 ## Update behavior
+
+Compose operations are serialized by default to reduce concurrent registry requests. Set `COMPOSE_PARALLEL_LIMIT=2` (or another positive integer) to increase concurrency. The updater exports this value even when configured without `export` in its `.env`; an explicit caller environment value takes precedence. Failed pulls retain three attempts by default, now spaced 60 seconds apart to allow recovery from transient failures or registry rate limits. Existing explicit `PULL_RETRY_DELAY` settings remain unchanged, including `0`.
 
 The scanner recognizes `compose.yaml`, `compose.yml`, `docker-compose.yaml`, and `docker-compose.yml`. Commands run inside each stack directory, leaving filename precedence, automatic override files, and stack `.env` settings to Compose. Inherited Compose settings such as `COMPOSE_FILE` and `COMPOSE_PROJECT_NAME` still apply; avoid setting these globally unless that is intended for every stack.
 
@@ -143,5 +146,13 @@ bash -n updater.sh
 python3 -m unittest discover -s tests -v
 ```
 
-Automated testing is configured via GitHub Actions in [`.github/workflows/ci.yml`](.github/workflows/ci.yml), which automatically validates Bash syntax, runs ShellCheck linting, and executes all 52 regression tests on every push and pull request.
+Automated testing is configured via GitHub Actions in [`.github/workflows/ci.yml`](.github/workflows/ci.yml), which automatically validates Bash syntax, runs ShellCheck linting, and executes the full regression suite on every push and pull request.
+
+## Release notes
+
+### v1.0.1
+
+- Default to sequential Compose operations with exported, configurable `COMPOSE_PARALLEL_LIMIT=1`; reject nonpositive or malformed limits before invoking Docker.
+- Increase the default pull retry delay from 5 to 60 seconds, retaining three attempts and explicit delay overrides (including `0`).
+- Add regression coverage for defaults, configuration export, caller precedence, validation, and retry behavior.
 
