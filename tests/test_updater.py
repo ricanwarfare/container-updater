@@ -21,17 +21,30 @@ if args == ['info']:
     if mode == 'hold': time.sleep(2)
     sys.exit(1 if mode == 'daemon_fail' else 0)
 if args == ['compose', 'version']: sys.exit(1 if mode == 'compose_fail' else 0)
+# cid -> (name, restart policy, autostart label)
+EXITED = {'cid-opted': ('opted', 'always', 'true'),
+          'cid-unlabelled': ('unlabelled', 'always', '<no value>')}
 if args[:2] == ['compose', 'ps']:
     if mode == 'ps_fail': sys.exit(1)
+    fmt = args[args.index('--format')+1] if '--format' in args else ''
+    if '{{' in fmt:
+        # Synology ContainerManager's Compose build rejects every template field.
+        print('format value "%s" could not be parsed: parsing failed' % fmt, file=sys.stderr)
+        sys.exit(1)
     status = args[args.index('--status')+1]
-    if status == 'exited': print('opted\nunlabelled')
+    quiet = '-q' in args or '--quiet' in args
+    if status == 'exited':
+        print('\n'.join(EXITED if quiet else (v[0] for v in EXITED.values())))
     elif status == 'running' and mode != 'empty':
         print('web')
         print('a warning on stderr', file=sys.stderr)
     elif status == 'restarting' and mode == 'duplicates': print('web\nworker')
     sys.exit(0)
 if args[0] == 'inspect':
-    print('always|true' if args[-1] == 'opted' else 'always|<no value>')
+    fmt = args[args.index('--format')+1]
+    target = args[-1]
+    name, policy, label = EXITED.get(target, (target, 'always', '<no value>'))
+    print('/%s|%s|%s' % (name, policy, label) if '{{.Name}}' in fmt else '%s|%s' % (policy, label))
     sys.exit(0)
 if args[0] == 'start': sys.exit(1 if mode == 'start_fail' else 0)
 if args[:2] == ['compose', 'pull']:
@@ -211,6 +224,19 @@ class UpdaterTests(unittest.TestCase):
     def test_autostart_requires_explicit_label(self):
         self.assertEqual(self.run_updater(AUTOSTART='true').returncode, 0)
         self.assertEqual([c['args'] for c in self.calls(('start',))], [['start', 'opted']])
+
+    def test_autostart_never_uses_compose_format_templates(self):
+        """Synology ContainerManager's Compose build fails every --format '{{...}}'
+        query, which used to abort the autostart scan and count a phantom failure."""
+        result = self.run_updater(AUTOSTART='true', DRY_RUN='true')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ps_calls = [c['args'] for c in self.calls(('compose', 'ps'))]
+        self.assertEqual(ps_calls[0], ['compose', 'ps', '--all', '--status', 'exited', '-q'])
+        for call in ps_calls:
+            self.assertFalse([arg for arg in call if '{{' in arg], call)
+        log = (self.root / 'logs/run.log').read_text()
+        self.assertIn('[DRY RUN] Would start: opted', log)
+        self.assertNotIn('Cannot list exited containers', log)
 
     def test_autostart_failure_retries_and_is_nonzero(self):
         self.assertEqual(self.run_updater(AUTOSTART='true', MODE='start_fail').returncode, 1)
@@ -510,7 +536,8 @@ class UpdaterTests(unittest.TestCase):
     def test_version_flag(self):
         result = self.run_updater(args=['--version'])
         self.assertEqual(result.returncode, 0)
-        self.assertIn('container-updater 1.0.1', result.stdout)
+        declared = SCRIPT.read_text().split('VERSION="', 1)[1].split('"', 1)[0]
+        self.assertEqual(result.stdout.strip(), 'container-updater ' + declared)
 
     def test_self_update_boolean_setting_validated(self):
         result = self.run_updater(SELF_UPDATE='invalid')

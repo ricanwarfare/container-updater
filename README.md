@@ -150,6 +150,11 @@ Automated testing is configured via GitHub Actions in [`.github/workflows/ci.yml
 
 ## Release notes
 
+### v1.0.2
+
+- List stopped containers for the autostart scan with `compose ps -q` and resolve names through `docker inspect`, instead of a Compose `--format '{{.Name}}'` template. Synology ContainerManager's Compose build (v2.20.1-6047) rejects every template field with `parsing failed` and exits 1, which aborted the scan and reported a phantom `Cannot list exited containers` failure on stacks that had updated fine.
+- Add regression coverage: the test daemon now fails any templated `compose ps`, so a reintroduced template breaks the suite.
+
 ### v1.0.1
 
 - Default to sequential Compose operations with exported, configurable `COMPOSE_PARALLEL_LIMIT=1`; reject nonpositive or malformed limits before invoking Docker.

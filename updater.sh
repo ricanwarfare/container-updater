@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-VERSION="1.0.1"
+VERSION="1.0.2"
 
 SOURCE="${BASH_SOURCE[0]}"
 while [ -h "$SOURCE" ]; do
@@ -565,15 +565,22 @@ for DIR in "${DOCKER_DIRS[@]}"; do
     if ! pushd "$DIR" >/dev/null; then fail "$DIR" 'Cannot enter stack directory'; continue; fi
     # Let Compose resolve its canonical filename and automatic override files.
     if [ "$AUTOSTART" = true ]; then
-        if EXITED=$(bounded "$DOCKER_BIN" compose ps --all --status exited --format '{{.Name}}' 2>>"$LOG_FILE"); then
+        if EXITED=$(bounded "$DOCKER_BIN" compose ps --all --status exited -q 2>>"$LOG_FILE"); then
             RETRY_LIST=()
-            while IFS= read -r name; do
-                [ -z "$name" ] && continue
-                if ! DETAILS=$(bounded "$DOCKER_BIN" inspect --format '{{.HostConfig.RestartPolicy.Name}}|{{index .Config.Labels "container-updater.autostart"}}' "$name" 2>>"$LOG_FILE"); then
-                    fail "$name" 'Cannot inspect autostart eligibility'; continue
+            while IFS= read -r cid; do
+                [ -z "$cid" ] && continue
+                # Resolve the container name through `docker inspect`, never through a
+                # Compose --format template: Synology ContainerManager's Compose build
+                # (v2.20.1-6047) rejects every {{...}} field with "parsing failed" and
+                # exits 1, which looked like "Cannot list exited containers" on a stack
+                # that had in fact updated fine.
+                if ! DETAILS=$(bounded "$DOCKER_BIN" inspect --format '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{index .Config.Labels "container-updater.autostart"}}' "$cid" 2>>"$LOG_FILE"); then
+                    fail "$cid" 'Cannot inspect autostart eligibility'; continue
                 fi
+                IFS='|' read -r name policy label <<< "$DETAILS"
+                name=${name#/}
                 # Restart policy alone cannot distinguish an intentional stop.
-                if [[ $DETAILS != 'always|true' && $DETAILS != 'unless-stopped|true' ]]; then continue; fi
+                if [[ $policy != always && $policy != unless-stopped ]] || [ "$label" != true ]; then continue; fi
                 if [ "$DRY_RUN" = true ]; then
                     log_msg "[DRY RUN] Would start: $name"
                 elif ! bounded "$DOCKER_BIN" start "$name" >> "$LOG_FILE" 2>&1; then
