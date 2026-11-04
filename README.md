@@ -51,7 +51,7 @@ A `.updaterignore` file inside a stack directory excludes it from updates and au
 | `AUTOSTART` | `false` | Recover explicitly labelled exited containers in included stacks |
 | `AUTOSTART_RETRY_DELAY` | `10` | Seconds before one retry of failed starts |
 | `PULL_RETRIES` | `3` | Maximum pull attempts, at least 1 |
-| `PULL_RETRY_DELAY` | `60` | Seconds between failed pull attempts; `0` disables the delay |
+| `PULL_RETRY_DELAYS` | `15 45 120` | Space-separated backoff in seconds per failed pull attempt; the final value repeats. `0` disables the delay |
 | `COMPOSE_PARALLEL_LIMIT` | `1` | Positive concurrency limit exported to Compose; `1` serializes Compose operations |
 | `WAIT_TIMEOUT` | `300` | Maximum seconds for Compose's running/healthy wait, at least 1 |
 | `STACK_TIMEOUT` | `1800` | Hard cap in seconds on each stack's Docker calls (pull / up / inspect / start); `0` disables |
@@ -66,7 +66,7 @@ Booleans accept exactly `true` or `false`. `--wait-timeout 0` or a zero timeout 
 
 ## Update behavior
 
-Compose operations are serialized by default to reduce concurrent registry requests. Set `COMPOSE_PARALLEL_LIMIT=2` (or another positive integer) to increase concurrency. The updater exports this value even when configured without `export` in its `.env`; an explicit caller environment value takes precedence. Failed pulls retain three attempts by default, now spaced 60 seconds apart to allow recovery from transient failures or registry rate limits. Existing explicit `PULL_RETRY_DELAY` settings remain unchanged, including `0`.
+Compose operations are serialized by default to reduce concurrent registry requests. Set `COMPOSE_PARALLEL_LIMIT=2` (or another positive integer) to increase concurrency. The updater exports this value even when configured without `export` in its `.env`; an explicit caller environment value takes precedence. Failed pulls retain three attempts by default, backing off `15`, `45` then `120` seconds so a registry rate limit (for example lscr.io's `toomanyrequests`) has time to clear instead of being re-tripped by a flat short retry. `PULL_RETRY_DELAY` is deprecated and ignored; set `PULL_RETRY_DELAYS` for a custom schedule, including `"0"` to disable the delay.
 
 The scanner recognizes `compose.yaml`, `compose.yml`, `docker-compose.yaml`, and `docker-compose.yml`. Commands run inside each stack directory, leaving filename precedence, automatic override files, and stack `.env` settings to Compose. Inherited Compose settings such as `COMPOSE_FILE` and `COMPOSE_PROJECT_NAME` still apply; avoid setting these globally unless that is intended for every stack.
 
@@ -149,6 +149,12 @@ python3 -m unittest discover -s tests -v
 Automated testing is configured via GitHub Actions in [`.github/workflows/ci.yml`](.github/workflows/ci.yml), which automatically validates Bash syntax, runs ShellCheck linting, and executes the full regression suite on every push and pull request.
 
 ## Release notes
+
+### v1.1.0
+
+- Replace the single fixed pull retry delay with a staged backoff schedule, `PULL_RETRY_DELAYS` (default `15 45 120` seconds; the final value repeats). A flat 5-second retry never outlived a registry rate-limit window: every nightly run on docker-vm and the Pi5 exhausted three attempts inside ~10 seconds against `lscr.io` (`toomanyrequests`), so stacks were reported failed while the images themselves were fine.
+- `PULL_RETRY_DELAY` is deprecated: still parsed for compatibility, ignored for scheduling, and reported once on stderr when set. `PULL_RETRY_DELAYS` is validated as a non-empty list of nonnegative integers before Docker is invoked.
+- Validation and retry behavior are covered by tests: default schedule, custom schedule with wraparound, caller precedence over `.env`, malformed values, and deprecation of `PULL_RETRY_DELAY`.
 
 ### v1.0.2
 

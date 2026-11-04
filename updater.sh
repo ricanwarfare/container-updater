@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-VERSION="1.0.2"
+VERSION="1.1.0"
 
 SOURCE="${BASH_SOURCE[0]}"
 while [ -h "$SOURCE" ]; do
@@ -13,7 +13,7 @@ SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 SCRIPT_PATH="$(cd -P "$(dirname "$SOURCE")" && pwd)/$(basename "$SOURCE")"
 # Explicit caller settings take precedence over the trusted shell config file.
 CONFIG_KEYS=(BASE_DIR LOG_FILE DRY_RUN PRUNE_IMAGES LOCK_FILE VERBOSE AUTOSTART
-    AUTOSTART_RETRY_DELAY PULL_RETRIES PULL_RETRY_DELAY COMPOSE_PARALLEL_LIMIT LOG_MAX_SIZE_KB
+    AUTOSTART_RETRY_DELAY PULL_RETRIES PULL_RETRY_DELAY PULL_RETRY_DELAYS COMPOSE_PARALLEL_LIMIT LOG_MAX_SIZE_KB
     EXCLUDE_DIRS DOCKER_BIN NOTIFY_FAILURE_WEBHOOK WAIT_TIMEOUT
     COMPOSE_WAIT_TIMEOUT RUN_HOOKS NOTIFY_SUCCESS_WEBHOOK
     STACK_TIMEOUT LOCK_STALE_SECONDS
@@ -303,7 +303,14 @@ VERBOSE="${VERBOSE:-true}"
 AUTOSTART="${AUTOSTART:-false}"
 AUTOSTART_RETRY_DELAY="${AUTOSTART_RETRY_DELAY:-10}"
 PULL_RETRIES="${PULL_RETRIES:-3}"
+# Deprecated: a single fixed delay. Kept so existing .env files still parse, but pull
+# retries now use PULL_RETRY_DELAYS; this value no longer affects them.
+PULL_RETRY_DELAY_SET="${PULL_RETRY_DELAY:+true}"
 PULL_RETRY_DELAY="${PULL_RETRY_DELAY:-60}"
+# Backoff per failed pull attempt, in seconds. The final value repeats if attempts exceed
+# the list. Registry rate limits (e.g. lscr.io "toomanyrequests") clear in seconds, so a
+# flat 5s retry just re-trips the limiter; staged backoff rides the burst out.
+PULL_RETRY_DELAYS="${PULL_RETRY_DELAYS:-15 45 120}"
 COMPOSE_PARALLEL_LIMIT="${COMPOSE_PARALLEL_LIMIT:-1}"
 LOG_MAX_SIZE_KB="${LOG_MAX_SIZE_KB:-0}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-300}"
@@ -327,6 +334,22 @@ done
 if (( PULL_RETRIES == 0 || WAIT_TIMEOUT == 0 )); then
     echo "[FATAL] PULL_RETRIES and WAIT_TIMEOUT must be positive" >&2
     exit 1
+fi
+PULL_RETRY_DELAY_COUNT=0
+for pull_delay in $PULL_RETRY_DELAYS; do
+    if [[ ! $pull_delay =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+        echo "[FATAL] PULL_RETRY_DELAYS must be a space-separated list of nonnegative integers" >&2
+        exit 1
+    fi
+    PULL_RETRY_DELAY_COUNT=$((PULL_RETRY_DELAY_COUNT + 1))
+done
+if (( PULL_RETRY_DELAY_COUNT == 0 )); then
+    echo "[FATAL] PULL_RETRY_DELAYS must not be empty" >&2
+    exit 1
+fi
+unset pull_delay
+if [ "$PULL_RETRY_DELAY_SET" = true ]; then
+    echo "[WARN] PULL_RETRY_DELAY is deprecated and ignored; set PULL_RETRY_DELAYS (default: 15 45 120)" >&2
 fi
 if [[ ! $COMPOSE_PARALLEL_LIMIT =~ ^[1-9][0-9]{0,8}$ ]]; then
     echo "[FATAL] COMPOSE_PARALLEL_LIMIT must be a positive integer (at most 9 digits)" >&2
@@ -500,6 +523,16 @@ bounded() {
         return "$LAST_BOUNDED_RC"
     fi
 }
+pull_retry_delay() {
+    # $1: the attempt that just failed. Prints its backoff in seconds; the final value
+    # in PULL_RETRY_DELAYS repeats once attempts exceed the list.
+    local attempt=$1 seen=0 delay=0
+    for delay in $PULL_RETRY_DELAYS; do
+        seen=$(( seen + 1 ))
+        if (( seen == attempt )); then printf '%s' "$delay"; return 0; fi
+    done
+    printf '%s' "$delay"
+}
 timeout_hint() {
     # Only claim a timeout when the preceding bounded call ACTUALLY timed out.
     # timeout(1) returns 124 when it kills the child, 137 when --kill-after fires.
@@ -646,8 +679,9 @@ for DIR in "${DOCKER_DIRS[@]}"; do
             PULL_SUCCESS=true
             break
         elif (( attempt < PULL_RETRIES )); then
-            log_msg "Pull attempt $attempt/$PULL_RETRIES failed; retrying in ${PULL_RETRY_DELAY}s"
-            sleep "$PULL_RETRY_DELAY"
+            delay=$(pull_retry_delay "$attempt")
+            log_msg "Pull attempt $attempt/$PULL_RETRIES failed; retrying in ${delay}s"
+            sleep "$delay"
         fi
     done
     if [ "$PULL_SUCCESS" = false ]; then

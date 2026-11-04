@@ -77,7 +77,7 @@ class UpdaterTests(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if k in ('PATH', 'HOME', 'LANG')}
         self.env.update(BASE_DIR=str(self.base), DOCKER_BIN=str(self.docker),
                         LOG_FILE='logs/run.log', LOCK_FILE='locks/run.lock',
-                        PULL_RETRY_DELAY='0', AUTOSTART_RETRY_DELAY='0',
+                        PULL_RETRY_DELAYS='0', AUTOSTART_RETRY_DELAY='0',
                         CALLS=str(self.root / 'calls'))
 
     def run_updater(self, args=(), **env):
@@ -180,23 +180,56 @@ class UpdaterTests(unittest.TestCase):
                 self.assertIn('COMPOSE_PARALLEL_LIMIT', result.stderr)
                 self.assertFalse(self.calls())
 
-    def test_pull_retry_delay_defaults_to_sixty_seconds(self):
-        self.env.pop('PULL_RETRY_DELAY')
+    def sleep_recorder(self):
         bindir = self.root / 'bin'
-        bindir.mkdir()
+        bindir.mkdir(exist_ok=True)
         sleep = bindir / 'sleep'
         sleep.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS.sleep"\n')
         sleep.chmod(0o755)
+        return bindir
+
+    def recorded_sleeps(self):
+        path = self.root / 'calls.sleep'
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_pull_retry_backoff_defaults_to_staged_schedule(self):
+        self.env.pop('PULL_RETRY_DELAYS')
+        bindir = self.sleep_recorder()
         result = self.run_updater(MODE='pull_fail', PATH=f"{bindir}:{self.env['PATH']}")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(len(self.calls(('compose', 'pull'))), 3)
-        self.assertEqual((self.root / 'calls.sleep').read_text().splitlines(), ['60', '60'])
+        self.assertEqual(self.recorded_sleeps(), ['15', '45'])
 
-    def test_zero_retry_delay_overrides_config(self):
-        (self.root / '.env').write_text('PULL_RETRY_DELAY=60\n')
-        result = self.run_updater(MODE='retry')
+    def test_custom_backoff_schedule_repeats_its_final_value(self):
+        bindir = self.sleep_recorder()
+        result = self.run_updater(MODE='pull_fail', PULL_RETRIES='5', PULL_RETRY_DELAYS='1 2',
+                                  PATH=f"{bindir}:{self.env['PATH']}")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(len(self.calls(('compose', 'pull'))), 5)
+        self.assertEqual(self.recorded_sleeps(), ['1', '2', '2', '2'])
+
+    def test_caller_backoff_overrides_env_file(self):
+        (self.root / '.env').write_text('PULL_RETRY_DELAYS=60\n')
+        result = self.run_updater(MODE='retry', PULL_RETRY_DELAYS='0')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.calls(('compose', 'pull'))), 2)
+
+    def test_deprecated_single_delay_is_ignored(self):
+        self.env.pop('PULL_RETRY_DELAYS')
+        bindir = self.sleep_recorder()
+        result = self.run_updater(MODE='pull_fail', PULL_RETRY_DELAY='99',
+                                  PATH=f"{bindir}:{self.env['PATH']}")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.recorded_sleeps(), ['15', '45'])
+        self.assertIn('PULL_RETRY_DELAY is deprecated', result.stderr)
+
+    def test_malformed_backoff_schedule_fails_before_docker(self):
+        for value in (' ', '15 abc', '-1', '1.5'):
+            with self.subTest(value=value):
+                result = self.run_updater(PULL_RETRY_DELAYS=value)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('PULL_RETRY_DELAYS', result.stderr)
+                self.assertFalse(self.calls())
 
     def test_status_failure_is_nonzero(self):
         self.assertEqual(self.run_updater(MODE='ps_fail').returncode, 1)
