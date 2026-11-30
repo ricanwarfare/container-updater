@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-VERSION="1.1.0"
+VERSION="1.1.1"
 
 SOURCE="${BASH_SOURCE[0]}"
 while [ -h "$SOURCE" ]; do
@@ -164,6 +164,8 @@ perform_self_update_standalone() {
             echo "[FATAL] Another updater instance is already running" >&2
             return 1
         fi
+        : > "$lock"
+        printf '%s %s\n' "$$" "$(date +%s)" >&9
     fi
 
     local repo="${GITHUB_REPO:-ricanwarfare/container-updater}"
@@ -310,7 +312,7 @@ PULL_RETRY_DELAY="${PULL_RETRY_DELAY:-60}"
 # Backoff per failed pull attempt, in seconds. The final value repeats if attempts exceed
 # the list. Registry rate limits (e.g. lscr.io "toomanyrequests") clear in seconds, so a
 # flat 5s retry just re-trips the limiter; staged backoff rides the burst out.
-PULL_RETRY_DELAYS="${PULL_RETRY_DELAYS:-15 45 120}"
+PULL_RETRY_DELAYS="${PULL_RETRY_DELAYS-15 45 120}"
 COMPOSE_PARALLEL_LIMIT="${COMPOSE_PARALLEL_LIMIT:-1}"
 LOG_MAX_SIZE_KB="${LOG_MAX_SIZE_KB:-0}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-300}"
@@ -335,18 +337,23 @@ if (( PULL_RETRIES == 0 || WAIT_TIMEOUT == 0 )); then
     echo "[FATAL] PULL_RETRIES and WAIT_TIMEOUT must be positive" >&2
     exit 1
 fi
-PULL_RETRY_DELAY_COUNT=0
-for pull_delay in $PULL_RETRY_DELAYS; do
+# Validate the raw value before splitting: pathname expansion must never turn a
+# malformed token into a valid delay. Only literal spaces separate integers.
+if [[ $PULL_RETRY_DELAYS =~ ^[[:blank:]]*$ ]]; then
+    echo "[FATAL] PULL_RETRY_DELAYS must not be empty" >&2
+    exit 1
+fi
+if [[ ! $PULL_RETRY_DELAYS =~ ^[\ ]*[0-9]+([\ ]+[0-9]+)*[\ ]*$ ]]; then
+    echo "[FATAL] PULL_RETRY_DELAYS must be a space-separated list of nonnegative integers" >&2
+    exit 1
+fi
+IFS=' ' read -r -a PULL_RETRY_DELAYS_ARRAY <<< "$PULL_RETRY_DELAYS"
+for pull_delay in "${PULL_RETRY_DELAYS_ARRAY[@]}"; do
     if [[ ! $pull_delay =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
         echo "[FATAL] PULL_RETRY_DELAYS must be a space-separated list of nonnegative integers" >&2
         exit 1
     fi
-    PULL_RETRY_DELAY_COUNT=$((PULL_RETRY_DELAY_COUNT + 1))
 done
-if (( PULL_RETRY_DELAY_COUNT == 0 )); then
-    echo "[FATAL] PULL_RETRY_DELAYS must not be empty" >&2
-    exit 1
-fi
 unset pull_delay
 if [ "$PULL_RETRY_DELAY_SET" = true ]; then
     echo "[WARN] PULL_RETRY_DELAY is deprecated and ignored; set PULL_RETRY_DELAYS (default: 15 45 120)" >&2
@@ -422,14 +429,22 @@ exec 9>>"$LOCK_FILE"
 if ! flock -n 9; then
     echo "[FATAL] Another updater instance is already running" >&2
     if (( LOCK_STALE_SECONDS > 0 )); then
-        # A wedged run holds this lock indefinitely and every scheduled tick then
-        # no-ops, so a stack can stay down for days. Report the age loudly enough
-        # that the skipped-run log line is diagnosable instead of silent.
-        LOCK_MTIME=$(stat -c %Y "$LOCK_FILE" 2>/dev/null || stat -f %m "$LOCK_FILE" 2>/dev/null || echo 0)
-        if (( LOCK_MTIME > 0 )); then
-            LOCK_AGE=$(( $(date +%s) - LOCK_MTIME ))
+        # New holders publish PID/start only after acquiring the kernel lock.
+        # Legacy/empty records have no known holder age; label the mtime fallback.
+        LOCK_RECORD=$(cat "$LOCK_FILE" 2>/dev/null || true)
+        LOCK_HOLDER='PID unknown/legacy (age from file mtime, not confirmed hold time)'
+        LOCK_START=0
+        if [[ $LOCK_RECORD =~ ^([1-9][0-9]{0,9})\ ([1-9][0-9]{0,10})$ ]]; then
+            LOCK_HOLDER="PID ${BASH_REMATCH[1]}"
+            LOCK_START=${BASH_REMATCH[2]}
+        else
+            LOCK_MTIME=$(stat -c %Y "$LOCK_FILE" 2>/dev/null || stat -f %m "$LOCK_FILE" 2>/dev/null || echo 0)
+            if [[ $LOCK_MTIME =~ ^[1-9][0-9]{0,10}$ ]]; then LOCK_START=$LOCK_MTIME; fi
+        fi
+        if (( LOCK_START > 0 )); then
+            LOCK_AGE=$(( $(date +%s) - LOCK_START ))
             if (( LOCK_AGE >= LOCK_STALE_SECONDS )); then
-                STALE_MSG="[ERROR] Lock held for ${LOCK_AGE}s (>= LOCK_STALE_SECONDS=${LOCK_STALE_SECONDS}); the previous run is likely wedged on a Docker call and is blocking all updates. Check 'ps -eo pid,etime,args | grep updater.sh' and ${LOG_FILE}."
+                STALE_MSG="[ERROR] Lock held for ${LOCK_AGE}s by ${LOCK_HOLDER} (>= LOCK_STALE_SECONDS=${LOCK_STALE_SECONDS}); the previous run may be wedged on a Docker call and is blocking all updates. Check 'ps -eo pid,etime,args | grep updater.sh' and ${LOG_FILE}."
                 printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$STALE_MSG" >> "$LOG_FILE"
                 echo "$STALE_MSG" >&2
             fi
@@ -437,6 +452,9 @@ if ! flock -n 9; then
     fi
     exit 1
 fi
+# Refresh metadata for this holder without replacing/unlinking the locked inode.
+: > "$LOCK_FILE"
+printf '%s %s\n' "$$" "$(date +%s)" >&9
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -526,12 +544,11 @@ bounded() {
 pull_retry_delay() {
     # $1: the attempt that just failed. Prints its backoff in seconds; the final value
     # in PULL_RETRY_DELAYS repeats once attempts exceed the list.
-    local attempt=$1 seen=0 delay=0
-    for delay in $PULL_RETRY_DELAYS; do
-        seen=$(( seen + 1 ))
-        if (( seen == attempt )); then printf '%s' "$delay"; return 0; fi
-    done
-    printf '%s' "$delay"
+    local index=$(( $1 - 1 ))
+    if (( index >= ${#PULL_RETRY_DELAYS_ARRAY[@]} )); then
+        index=$(( ${#PULL_RETRY_DELAYS_ARRAY[@]} - 1 ))
+    fi
+    printf '%s' "${PULL_RETRY_DELAYS_ARRAY[index]}"
 }
 timeout_hint() {
     # Only claim a timeout when the preceding bounded call ACTUALLY timed out.
@@ -609,6 +626,9 @@ for DIR in "${DOCKER_DIRS[@]}"; do
                 # that had in fact updated fine.
                 if ! DETAILS=$(bounded "$DOCKER_BIN" inspect --format '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{index .Config.Labels "container-updater.autostart"}}' "$cid" 2>>"$LOG_FILE"); then
                     fail "$cid" 'Cannot inspect autostart eligibility'; continue
+                fi
+                if [[ $DETAILS == *$'\n'* ]]; then
+                    fail "$cid" 'Invalid multiline autostart details'; continue
                 fi
                 IFS='|' read -r name policy label <<< "$DETAILS"
                 name=${name#/}

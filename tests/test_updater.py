@@ -1,6 +1,8 @@
 """Behavioral regression tests; never invoke a real Docker daemon."""
+import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -44,6 +46,7 @@ if args[0] == 'inspect':
     fmt = args[args.index('--format')+1]
     target = args[-1]
     name, policy, label = EXITED.get(target, (target, 'always', '<no value>'))
+    if mode == 'multiline_label' and target == 'cid-opted': label = 'true\njunk'
     print('/%s|%s|%s' % (name, policy, label) if '{{.Name}}' in fmt else '%s|%s' % (policy, label))
     sys.exit(0)
 if args[0] == 'start': sys.exit(1 if mode == 'start_fail' else 0)
@@ -230,6 +233,85 @@ class UpdaterTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn('PULL_RETRY_DELAYS', result.stderr)
                 self.assertFalse(self.calls())
+
+    def test_glob_backoff_is_rejected_before_docker(self):
+        # The old validation expands this to a valid numeric filename.
+        (self.root / '15').touch()
+        result = self.run_updater(PULL_RETRY_DELAYS='[0-9]*')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('[FATAL] PULL_RETRY_DELAYS', result.stderr)
+        self.assertFalse(self.calls())
+
+    def test_explicit_empty_backoff_is_fatal(self):
+        result = self.run_updater(PULL_RETRY_DELAYS='')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('[FATAL] PULL_RETRY_DELAYS must not be empty', result.stderr)
+        self.assertFalse(self.calls())
+
+    def test_multiline_autostart_details_are_rejected(self):
+        result = self.run_updater(AUTOSTART='true', MODE='multiline_label')
+        self.assertFalse(self.calls(('start',)))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('[ERROR] cid-opted: Invalid multiline autostart details',
+                      (self.root / 'logs/run.log').read_text())
+
+    def recorded_lock_contention(self, start, mtime=None):
+        lock = self.root / 'locks/run.lock'
+        lock.parent.mkdir(exist_ok=True)
+        lock.write_text(f'{os.getpid()} {start}\n')
+        if mtime is not None:
+            os.utime(lock, (mtime, mtime))
+        with lock.open('a') as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_updater(LOCK_STALE_SECONDS='60')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('already running', result.stderr)
+        return result
+
+    def test_fresh_holder_record_overrides_old_file_mtime(self):
+        now = int(time.time())
+        result = self.recorded_lock_contention(now, mtime=now - 7200)
+        self.assertNotIn('[ERROR]', result.stderr)
+
+    def test_long_held_record_reports_pid_and_correct_age(self):
+        start = int(time.time()) - 7200
+        result = self.recorded_lock_contention(start)
+        self.assertIn('[ERROR]', result.stderr)
+        self.assertIn(f'PID {os.getpid()}', result.stderr)
+        match = re.search(r'Lock held for (\d+)s', result.stderr)
+        self.assertIsNotNone(match, result.stderr)
+        assert match is not None
+        self.assertGreaterEqual(int(match[1]), 7200)
+        self.assertLessEqual(int(match[1]), int(time.time()) - start)
+        self.assertIn(result.stderr.splitlines()[-1],
+                      (self.root / 'logs/run.log').read_text())
+
+    def test_new_holder_refreshes_previous_run_lock_record(self):
+        lock = self.root / 'locks/run.lock'
+        lock.parent.mkdir()
+        old = int(time.time()) - 7200
+        lock.write_text(f'99999999 {old}\n')
+        os.utime(lock, (old, old))
+        before = int(time.time())
+        process = subprocess.Popen(['bash', str(self.root / 'updater.sh')],
+                                   env={**self.env, 'MODE': 'hold'}, cwd=self.root,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 3
+            while not self.calls() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(self.calls())
+            result = self.run_updater(LOCK_STALE_SECONDS='60')
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn('[ERROR]', result.stderr)
+            pid, start = map(int, lock.read_text().split())
+            self.assertEqual(pid, process.pid)
+            self.assertGreaterEqual(start, before)
+            self.assertLessEqual(start, int(time.time()))
+            self.assertEqual(process.wait(timeout=6), 0)
+        finally:
+            if process.poll() is None: process.kill()
+            process.communicate()
 
     def test_status_failure_is_nonzero(self):
         self.assertEqual(self.run_updater(MODE='ps_fail').returncode, 1)
