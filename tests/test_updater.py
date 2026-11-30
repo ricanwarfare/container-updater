@@ -47,6 +47,7 @@ if args[0] == 'inspect':
     target = args[-1]
     name, policy, label = EXITED.get(target, (target, 'always', '<no value>'))
     if mode == 'multiline_label' and target == 'cid-opted': label = 'true\njunk'
+    if mode == 'trailing_newline_label' and target == 'cid-opted': label = 'true\n'
     print('/%s|%s|%s' % (name, policy, label) if '{{.Name}}' in fmt else '%s|%s' % (policy, label))
     sys.exit(0)
 if args[0] == 'start': sys.exit(1 if mode == 'start_fail' else 0)
@@ -255,10 +256,11 @@ class UpdaterTests(unittest.TestCase):
         self.assertIn('[ERROR] cid-opted: Invalid multiline autostart details',
                       (self.root / 'logs/run.log').read_text())
 
-    def recorded_lock_contention(self, start, mtime=None):
+    def recorded_lock_contention(self, start, mtime=None, pid=None):
         lock = self.root / 'locks/run.lock'
         lock.parent.mkdir(exist_ok=True)
-        lock.write_text(f'{os.getpid()} {start}\n')
+        pid = os.getpid() if pid is None else pid
+        lock.write_text(f'{pid} {start}\n')
         if mtime is not None:
             os.utime(lock, (mtime, mtime))
         with lock.open('a') as holder:
@@ -284,6 +286,21 @@ class UpdaterTests(unittest.TestCase):
         self.assertGreaterEqual(int(match[1]), 7200)
         self.assertLessEqual(int(match[1]), int(time.time()) - start)
         self.assertIn(result.stderr.splitlines()[-1],
+                      (self.root / 'logs/run.log').read_text())
+
+    def test_previous_holder_record_does_not_trigger_a_stale_alarm(self):
+        """A contender can read the previous holder's record after the new
+        holder acquired flock but before it published its own: the dead PID
+        must not be reported as the current holder."""
+        result = self.recorded_lock_contention(int(time.time()) - 7200, pid=99999999)
+        self.assertNotIn('[ERROR]', result.stderr)
+        self.assertNotIn('Lock held for', result.stderr)
+
+    def test_trailing_newline_label_is_rejected(self):
+        result = self.run_updater(AUTOSTART='true', MODE='trailing_newline_label')
+        self.assertFalse(self.calls(('start',)))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Invalid multiline autostart details',
                       (self.root / 'logs/run.log').read_text())
 
     def test_new_holder_refreshes_previous_run_lock_record(self):

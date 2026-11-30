@@ -435,8 +435,16 @@ if ! flock -n 9; then
         LOCK_HOLDER='PID unknown/legacy (age from file mtime, not confirmed hold time)'
         LOCK_START=0
         if [[ $LOCK_RECORD =~ ^([1-9][0-9]{0,9})\ ([1-9][0-9]{0,10})$ ]]; then
-            LOCK_HOLDER="PID ${BASH_REMATCH[1]}"
-            LOCK_START=${BASH_REMATCH[2]}
+            LOCK_PID=${BASH_REMATCH[1]}
+            # A new holder opens the file, then acquires flock, then publishes
+            # its record. A contender in that window sees the PREVIOUS holder's
+            # record; if that PID is gone, its age is not the current hold time.
+            if ps -p "$LOCK_PID" >/dev/null 2>&1; then
+                LOCK_HOLDER="PID ${LOCK_PID}"
+                LOCK_START=${BASH_REMATCH[2]}
+            else
+                LOCK_HOLDER="PID ${LOCK_PID} (not running; current holder has not published yet)"
+            fi
         else
             LOCK_MTIME=$(stat -c %Y "$LOCK_FILE" 2>/dev/null || stat -f %m "$LOCK_FILE" 2>/dev/null || echo 0)
             if [[ $LOCK_MTIME =~ ^[1-9][0-9]{0,10}$ ]]; then LOCK_START=$LOCK_MTIME; fi
@@ -624,9 +632,14 @@ for DIR in "${DOCKER_DIRS[@]}"; do
                 # (v2.20.1-6047) rejects every {{...}} field with "parsing failed" and
                 # exits 1, which looked like "Cannot list exited containers" on a stack
                 # that had in fact updated fine.
-                if ! DETAILS=$(bounded "$DOCKER_BIN" inspect --format '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{index .Config.Labels "container-updater.autostart"}}' "$cid" 2>>"$LOG_FILE"); then
+                if ! DETAILS=$( { bounded "$DOCKER_BIN" inspect --format '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{index .Config.Labels "container-updater.autostart"}}' "$cid" 2>>"$LOG_FILE" && printf '\001'; } ); then
                     fail "$cid" 'Cannot inspect autostart eligibility'; continue
                 fi
+                # Command substitution strips TRAILING newlines; the sentinel
+                # keeps a label ending in a newline visible to the gate below.
+                # Remove the command's own final newline, then the sentinel.
+                DETAILS=${DETAILS%$'\001'}
+                DETAILS=${DETAILS%$'\n'}
                 if [[ $DETAILS == *$'\n'* ]]; then
                     fail "$cid" 'Invalid multiline autostart details'; continue
                 fi
