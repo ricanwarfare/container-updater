@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-VERSION="1.1.1"
+VERSION="1.2.0"
 
 SOURCE="${BASH_SOURCE[0]}"
 while [ -h "$SOURCE" ]; do
@@ -234,7 +234,7 @@ Usage: updater.sh [OPTIONS]
   -q, --quiet, --no-verbose  Suppress logs to stdout (log file only)
   -b, --base-dir DIR         Parent directory of Compose stacks
   -e, --exclude DIRS         Colon-separated directory names to skip
-  -p, --prune                Enable dangling image pruning
+  -p, --prune                Enable guarded image retention (Python 3.8+)
       --no-prune            Disable image pruning
       --no-autostart        Disable labelled container recovery
       --wait-timeout SEC    Health wait timeout (0 uses 300 seconds)
@@ -300,7 +300,7 @@ BASE_DIR=$(cd "$BASE_DIR" && pwd)
 LOG_FILE="${LOG_FILE:-$BASE_DIR/container-updater/updater.log}"
 LOCK_FILE="${LOCK_FILE:-$BASE_DIR/container-updater/updater.lock}"
 DRY_RUN="${DRY_RUN:-false}"
-PRUNE_IMAGES="${PRUNE_IMAGES:-true}"
+PRUNE_IMAGES="${PRUNE_IMAGES:-false}"
 VERBOSE="${VERBOSE:-true}"
 AUTOSTART="${AUTOSTART:-false}"
 AUTOSTART_RETRY_DELAY="${AUTOSTART_RETRY_DELAY:-10}"
@@ -739,14 +739,120 @@ for DIR in "${DOCKER_DIRS[@]}"; do
     popd >/dev/null
 done
 if (( ${#DOCKER_DIRS[@]} == 0 )); then log_msg "No Compose directories found in $BASE_DIR"; fi
-if [ "$PRUNE_IMAGES" = true ] && (( ${#DOCKER_DIRS[@]} > 0 && FAILURES == 0 )); then
-    if [ "$DRY_RUN" = true ]; then
-        log_msg '[DRY RUN] Would run: docker image prune -f'
-    else
-        log_msg 'Pruning dangling images...'
-        if ! "$DOCKER_BIN" image prune -f >> "$LOG_FILE" 2>&1; then
-            fail Docker 'Image pruning failed'
-        fi
+if [ "$PRUNE_IMAGES" = true ] && (( UPDATED_COUNT + PLANNED_COUNT > 0 && FAILURES == 0 )); then
+    # Keep the release self-contained. Never fall back to a daemon-wide prune.
+    if ! python3 -I - "$DOCKER_BIN" "$LOCK_FILE.images.json" "$DRY_RUN" "$STACK_TIMEOUT" >> "$LOG_FILE" 2>&1 <<'PYTHON'
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+binary, filename, preview, timeout = sys.argv[1:]
+state = Path(filename)
+now = int(time.time())
+image_id = re.compile(r'sha256:[0-9a-f]{64}')
+
+
+def docker(*args):
+    return subprocess.check_output([binary, *args], text=True, timeout=int(timeout) or None,
+                                   stderr=subprocess.DEVNULL)
+
+
+def references(all_containers=False):
+    flags = ['-a'] if all_containers else []
+    ids = docker('container', 'ls', *flags, '-q', '--no-trunc').split()
+    if not ids:
+        return set()
+    images = docker('container', 'inspect', '--format', '{{.Image}}', *ids).split()
+    if len(images) != len(ids) or not all(image_id.fullmatch(x) for x in images):
+        raise ValueError('invalid container inventory')
+    return set(images)
+
+
+def dangling():
+    return set(docker('image', 'ls', '-q', '--no-trunc', '--filter', 'dangling=true').split())
+
+
+def inspect(ids):
+    if not ids:
+        return {}
+    rows = json.loads(docker('image', 'inspect', *sorted(ids)))
+    result = {row['Id']: row for row in rows}
+    if set(result) != ids:
+        raise ValueError('incomplete image inventory')
+    return result
+
+
+def active_tags():
+    tags = {}
+    for key, row in inspect(references()).items():
+        names = row['RepoTags'] or []
+        digests = row['RepoDigests'] or []
+        if len(names) != 1 or not digests:
+            continue
+        name = names[0]
+        repo, _, tag = name.rpartition(':')
+        if not repo or '@' in name or 'rollback' in tag.lower():
+            continue
+        if all(d.startswith(repo + '@') and image_id.fullmatch(d.split('@', 1)[1]) for d in digests):
+            tags[key] = name
+    return tags
+
+
+def plan(previous):
+    active = active_tags()
+    tracked = {k: dict(tag=v, since=0) for k, v in active.items()}
+    retired = (dangling() & previous.keys()) - references(True)
+    if not all(image_id.fullmatch(k) for k in retired):
+        raise ValueError('invalid image ID')
+    for key, row in inspect(retired).items():
+        item = previous[key]
+        tag, since = item['tag'], item['since']
+        if type(since) is not int or not 0 <= since <= now:
+            raise ValueError('invalid retirement timestamp')
+        if tag not in active.values() or row['RepoTags'] or key in active:
+            continue
+        tracked[key] = dict(tag=tag, since=since or now)
+    # Keep at least two more recently retired versions of each exact tag, including ties.
+    candidates = set()
+    for key, item in tracked.items():
+        since = item['since']
+        if since and now - since >= 30 * 86400:
+            newer = sum(v['tag'] == item['tag'] and v['since'] > since for v in tracked.values())
+            if newer >= 2:
+                candidates.add(key)
+    return tracked, candidates
+
+
+def main():
+    previous = json.loads(state.read_text()) if state.exists() else {}
+    tracked, candidates = plan(previous)
+    print('Image retention: %d tracked, %d eligible' % (len(tracked), len(candidates)), flush=True)
+    if preview == 'true':
+        for key in sorted(candidates):
+            print('[DRY RUN] Would remove image', key)
+        return
+    with tempfile.NamedTemporaryFile(mode='w', dir=state.parent, delete=False) as tmp:
+        json.dump(tracked, tmp)
+    os.replace(tmp.name, state)
+    for key in sorted(candidates):
+        if key not in dangling() or key in references(True) or inspect({key})[key]['RepoTags']:
+            raise RuntimeError('inventory changed')
+        print('Removing retired image', key, flush=True)
+        docker('image', 'rm', '--no-prune', key)
+
+
+try:
+    main()
+except Exception as exc:
+    sys.exit('Image retention aborted: ' + type(exc).__name__)
+PYTHON
+    then
+        fail Docker 'Image pruning failed'
     fi
 fi
 DURATION=$((SECONDS - START_TIME))

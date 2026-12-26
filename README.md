@@ -7,7 +7,7 @@ A Bash utility that discovers Docker Compose stacks in the immediate subdirector
 - Linux with Bash 4.3+, `flock` (util-linux), and standard utilities (`gzip` for compressed log rotation).
 - Docker with access to its daemon, and the Compose V2 plugin supporting `up --wait --wait-timeout`.
 - `curl` if failure webhooks are enabled.
-- Python 3 only to run the regression tests.
+- Python 3.8+ for guarded image pruning and regression tests.
 
 ## Setup
 
@@ -47,7 +47,7 @@ A `.updaterignore` file inside a stack directory excludes it from updates and au
 | `LOCK_FILE` | `$BASE_DIR/container-updater/updater.lock` | Persistent file used for a kernel lock |
 | `DRY_RUN` | `false` | Inspect and log proposed actions without Docker mutations or webhooks |
 | `VERBOSE` | `true` | Print log messages to standard output in addition to the log file |
-| `PRUNE_IMAGES` | `true` | Prune host-wide dangling images after a failure-free run with discovered stacks |
+| `PRUNE_IMAGES` | `false` | Enable guarded host-wide image retention after successful updates |
 | `AUTOSTART` | `false` | Recover explicitly labelled exited containers in included stacks |
 | `AUTOSTART_RETRY_DELAY` | `10` | Seconds before one retry of failed starts |
 | `PULL_RETRIES` | `3` | Maximum pull attempts, at least 1 |
@@ -74,7 +74,16 @@ Only running or restarting services are selected. Paused-only and stopped-only s
 
 A failed pull skips recreation for that stack. Status, autostart, pull, startup, and pruning failures are logged and result in exit code 1; other stacks continue where possible. Pruning is skipped after failures. Docker/Compose preflight failures stop the run. Success, including no eligible stacks, returns 0. Interrupts use exit codes 130/143.
 
-The health wait detects startup failures; it does not roll back updates or guarantee continued health. Services without health checks need only reach the running state. `WAIT_TIMEOUT` bounds the health wait only, not image downloads or the whole command. `STACK_TIMEOUT` additionally bounds each individual Docker call, so a Docker socket call that wedges cannot stall the run — and therefore the run lock — indefinitely; when it fires, the failure is logged with the cap that triggered it. Set `STACK_TIMEOUT` below your scheduler's interval so one stack cannot consume the whole window. Note that `STACK_TIMEOUT` requires `timeout` on `PATH`, and a stack-level cap cannot tear down a nested Compose child that ignores `SIGTERM`, which is why no whole-run timeout option is offered: a run-wide cap that cannot reliably kill its own children would only give false assurance. `image prune -f` removes dangling images across the daemon, including images unrelated to included stacks; it does not remove all unused tagged images. Set `PRUNE_IMAGES=false` to disable this.
+The health wait detects startup failures; it does not roll back updates or guarantee continued health. Services without health checks need only reach the running state. `WAIT_TIMEOUT` bounds the health wait only, not image downloads or the whole command. `STACK_TIMEOUT` additionally bounds each individual Docker call, so a Docker socket call that wedges cannot stall the run — and therefore the run lock — indefinitely; when it fires, the failure is logged with the cap that triggered it. Set `STACK_TIMEOUT` below your scheduler's interval so one stack cannot consume the whole window. Note that `STACK_TIMEOUT` requires `timeout` on `PATH`, and a stack-level cap cannot tear down a nested Compose child that ignores `SIGTERM`, which is why no whole-run timeout option is offered: a run-wide cap that cannot reliably kill its own children would only give false assurance.
+
+### Guarded image retention (v1.2.0+)
+
+**Check `./updater.sh --version` first.** Older releases use an unrestricted dangling-image prune. Leave `PRUNE_IMAGES=false` until the new script is installed. On the new version preview with `./updater.sh --dry-run --prune` and check the log. Set `PRUNE_IMAGES=true` in the host's `.env` to use the existing update schedule, or override it with `--no-prune`. No second cron job is needed.
+
+- Only after at least one successful stack update and zero failures, record running images with one tag and matching registry digests. Scope is the entire Docker daemon, **not** limited by `BASE_DIR` or `EXCLUDE_DIRS`. Use one trusted local daemon and a private, persistent lock directory per installation. Do not run concurrent external image management.
+- Start the 30-day clock when a previously recorded image is first observed dangling, unused by **any** container (including stopped ones), with the same tag now running on a replacement. This is observation time, not build time. Checks happen only on enabled successful runs; changes between observations cannot be detected. Untracked old images are never swept up.
+- Keep at least the two most recently retired images per exact tag. Preserve tagged images, local-only builds and uncertain provenance. Pin any additional rollback with a separate tag. Before removal recheck Docker's dangling filter, container references and tags. Use full IDs with `docker image rm --no-prune`, never force, never remove volumes or prune build cache.
+- The journal is `<LOCK_FILE>.images.json`, replaced atomically. First run only establishes a baseline. Losing the journal restarts tracking; malformed JSON fails the run. Dry runs preview existing candidates without writing the journal. Missing Python or failed Docker checks report failure rather than falling back to a broad prune.
 
 ### Optional autostart
 
@@ -150,6 +159,10 @@ Automated testing is configured via GitHub Actions in [`.github/workflows/ci.yml
 
 ## Release notes
 
+### v1.2.0
+
+- Image pruning now defaults off. Existing opt-ins switch to 30-day guarded retention with two rollback versions per tag; Python 3.8+ required when enabled.
+
 ### v1.1.0
 
 - Replace the single fixed pull retry delay with a staged backoff schedule, `PULL_RETRY_DELAYS` (default `15 45 120` seconds; the final value repeats). A flat 5-second retry never outlived a registry rate-limit window: every nightly run on docker-vm and the Pi5 exhausted three attempts inside ~10 seconds against `lscr.io` (`toomanyrequests`), so stacks were reported failed while the images themselves were fine.
@@ -166,4 +179,3 @@ Automated testing is configured via GitHub Actions in [`.github/workflows/ci.yml
 - Default to sequential Compose operations with exported, configurable `COMPOSE_PARALLEL_LIMIT=1`; reject nonpositive or malformed limits before invoking Docker.
 - Increase the default pull retry delay from 5 to 60 seconds, retaining three attempts and explicit delay overrides (including `0`).
 - Add regression coverage for defaults, configuration export, caller precedence, validation, and retry behavior.
-

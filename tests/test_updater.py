@@ -59,7 +59,29 @@ if args[:2] == ['compose', 'pull']:
 if args[:2] == ['compose', 'up']:
     if mode == 'hang': time.sleep(300)
     sys.exit(1 if mode == 'up_fail' else 0)
-if args[:2] == ['image', 'prune']: sys.exit(1 if mode == 'prune_fail' else 0)
+if args[0] in ('container','image'):
+    ids=['sha256:'+str(i)*64 for i in range(1,7)]
+    stage=int(os.environ.get('STAGE','1'))
+    current=ids[stage-1]
+    if args[:2]==['container','ls']:
+        if mode=='prune_fail': sys.exit(1)
+        print('a'*64)
+        if mode=='stopped' and '-a' in args: print('b'*64)
+    elif args[:2]==['container','inspect']:
+        print(current)
+        if 'b'*64 in args: print(ids[0])
+    elif args[:2]==['image','ls']:
+        print('\n'.join(ids[:stage-1]+[ids[-1]]))
+    elif args[:2]==['image','inspect']:
+        def image(i):
+            tags=['example/app:latest'] if i==current else []
+            if mode=='retag' and i==ids[0]: tags=['example/app:rollback']
+            return dict(Id=i, RepoTags=tags, RepoDigests=[] if mode=='local' or not tags else ['example/app@'+i],Config={'Labels':{}})
+        print(json.dumps([image(i) for i in args if i in ids]))
+    elif args[:2]==['image','rm']:
+        sys.exit(1 if mode=='rm_fail' else 0)
+    else: sys.exit(2)
+    sys.exit(0)
 print('unexpected arguments', args, file=sys.stderr)
 sys.exit(2)
 '''
@@ -339,7 +361,52 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
 
     def test_prune_failure_is_nonzero(self):
-        self.assertEqual(self.run_updater(MODE='prune_fail').returncode, 1)
+        self.assertEqual(self.run_updater(PRUNE_IMAGES='true', MODE='prune_fail').returncode, 1)
+
+    def test_pruning_is_opt_in(self):
+        self.assertEqual(self.run_updater().returncode, 0)
+        self.assertFalse(self.calls(('image',)))
+        self.run_updater(PRUNE_IMAGES='true', MODE='up_fail')
+        self.assertFalse(self.calls(('image',)))
+
+    def seed_pruning(self):
+        state = self.root / 'locks/run.lock.images.json'
+        for n in range(1, 5):
+            result = self.run_updater(args=['--prune'], STAGE=str(n))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(state.read_text())
+            if n < 4:
+                continue
+            for key, item in data.items():
+                if item['since']:
+                    item['since'] -= (34 - int(key[-1])) * 86400
+            state.write_text(json.dumps(data))
+        self.assertFalse(self.calls(('image', 'rm')))
+        return state
+
+    def test_guarded_pruning(self):
+        state = self.seed_pruning()
+        old = state.read_bytes()
+        self.assertEqual(self.run_updater(args=['--dry-run','--prune'], STAGE='4').returncode, 0)
+        self.assertEqual(state.read_bytes(), old)
+        self.assertFalse(self.calls(('image','rm')))
+        self.assertEqual(self.run_updater(PRUNE_IMAGES='true', STAGE='4').returncode, 0)
+        self.assertEqual([c['args'] for c in self.calls(('image','rm'))],
+                         [['image','rm','--no-prune','sha256:'+'1'*64]])
+
+    def test_prune_protections(self):
+        state = self.seed_pruning()
+        old = state.read_bytes()
+        for mode in ('stopped','retag','local'):
+            state.write_bytes(old)
+            self.assertEqual(self.run_updater(PRUNE_IMAGES='true', STAGE='4', MODE=mode).returncode, 0)
+            self.assertFalse(self.calls(('image','rm')))
+        state.write_bytes(old)
+        self.assertEqual(self.run_updater(PRUNE_IMAGES='true', STAGE='4', MODE='rm_fail').returncode, 1)
+        state.write_text('broken')
+        self.assertEqual(self.run_updater(PRUNE_IMAGES='true', STAGE='4').returncode, 1)
+        self.assertEqual(len(self.calls(('image','rm'))), 1)
+
 
     def test_no_active_services_are_not_started(self):
         self.assertEqual(self.run_updater(MODE='empty').returncode, 0)
@@ -812,5 +879,4 @@ sys.exit(0)
 
 if __name__ == '__main__':
     unittest.main()
-
 
