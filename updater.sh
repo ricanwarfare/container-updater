@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 SOURCE="${BASH_SOURCE[0]}"
 while [ -h "$SOURCE" ]; do
@@ -17,7 +17,8 @@ CONFIG_KEYS=(BASE_DIR LOG_FILE DRY_RUN PRUNE_IMAGES LOCK_FILE VERBOSE AUTOSTART
     EXCLUDE_DIRS DOCKER_BIN NOTIFY_FAILURE_WEBHOOK WAIT_TIMEOUT
     COMPOSE_WAIT_TIMEOUT RUN_HOOKS NOTIFY_SUCCESS_WEBHOOK
     STACK_TIMEOUT LOCK_STALE_SECONDS
-    SELF_UPDATE GITHUB_REPO)
+    SELF_UPDATE GITHUB_REPO SIGNATURE_POLICY_FILE SIGNATURE_REQUIRE COSIGN_BIN
+    STATUS_FILE METRICS_FILE STATUS_TOKEN)
 declare -A CALLER_CONFIG=()
 for key in "${CONFIG_KEYS[@]}"; do
     if [[ -v $key ]]; then CALLER_CONFIG[$key]="${!key}"; fi
@@ -240,6 +241,11 @@ Usage: updater.sh [OPTIONS]
       --wait-timeout SEC    Health wait timeout (0 uses 300 seconds)
       --stack-timeout SEC   Hard cap on one stack's Docker calls (0 disables, default 1800)
       --no-hooks            Disable pre/post-update shell hooks
+      --signature-policy FILE  Verify pulled images with cosign using FILE rules
+      --no-signature        Disable signature verification
+      --require-signature   Refuse images not covered by any signature rule
+      --status              Print the last run's JSON status and exit
+      --serve-status ADDR   Serve /healthz, /status and /metrics (e.g. 127.0.0.1:8090)
   -u, --self-update          Update this script to latest GitHub release and exit
       --auto-update         Enable self-update check before stack updates
       --no-auto-update      Disable self-update check before stack updates
@@ -258,6 +264,9 @@ while (( $# > 0 )); do
         --no-prune) PRUNE_IMAGES=false; shift ;;
         --no-autostart) AUTOSTART=false; shift ;;
         --no-hooks) RUN_HOOKS=false; shift ;;
+        --no-signature) SIGNATURE_POLICY_FILE=""; SIGNATURE_REQUIRE=false; shift ;;
+        --require-signature) SIGNATURE_REQUIRE=true; shift ;;
+        --status) DO_STATUS=true; shift ;;
         --version) echo "container-updater $VERSION"; exit 0 ;;
         -u|--self-update) DO_SELF_UPDATE=true; shift ;;
         --auto-update) SELF_UPDATE=true; shift ;;
@@ -269,7 +278,7 @@ while (( $# > 0 )); do
             fi
             EXCLUDE_DIRS=$2
             shift 2 ;;
-        -b|--base-dir|--wait-timeout|--stack-timeout)
+        -b|--base-dir|--wait-timeout|--stack-timeout|--signature-policy|--serve-status)
             if (( $# < 2 )) || [[ -z $2 || $2 == --* ]]; then
                 echo "[FATAL] $1 requires an argument" >&2; exit 1
             fi
@@ -277,6 +286,8 @@ while (( $# > 0 )); do
                 -b|--base-dir) BASE_DIR=$2 ;;
                 --wait-timeout) WAIT_TIMEOUT=$2 ;;
                 --stack-timeout) STACK_TIMEOUT=$2 ;;
+                --signature-policy) SIGNATURE_POLICY_FILE=$2 ;;
+                --serve-status) SERVE_STATUS=$2 ;;
             esac
             shift 2 ;;
         *) echo "[FATAL] Unknown option: $1" >&2; exit 1 ;;
@@ -299,6 +310,137 @@ fi
 BASE_DIR=$(cd "$BASE_DIR" && pwd)
 LOG_FILE="${LOG_FILE:-$BASE_DIR/container-updater/updater.log}"
 LOCK_FILE="${LOCK_FILE:-$BASE_DIR/container-updater/updater.lock}"
+STATUS_FILE="${STATUS_FILE:-$(dirname "$LOG_FILE")/updater.status.json}"
+METRICS_FILE="${METRICS_FILE:-$(dirname "$LOG_FILE")/updater.metrics.prom}"
+STATUS_TOKEN="${STATUS_TOKEN:-}"
+canonical_for_check() {
+    local path="$1" dir base
+    dir=$(dirname "$path")
+    base=$(basename "$path")
+    if [ -d "$dir" ]; then
+        printf '%s/%s' "$(cd "$dir" && pwd)" "$base"
+    else
+        case "$path" in
+            /*) printf '%s' "$path" ;;
+            *) printf '%s/%s' "$PWD" "$path" ;;
+        esac
+    fi
+}
+same_artifact() {
+    [ "$1" = "$2" ] || { [ -e "$1" ] && [ -e "$2" ] && [ "$1" -ef "$2" ]; }
+}
+if [ "${DO_STATUS:-false}" = true ]; then
+    if [ -r "$STATUS_FILE" ]; then cat "$STATUS_FILE"; exit 0; fi
+    echo "[FATAL] No status file found at $STATUS_FILE" >&2
+    exit 1
+fi
+if [ -n "${SERVE_STATUS:-}" ]; then
+    check_status=$(canonical_for_check "$STATUS_FILE")
+    check_metrics=$(canonical_for_check "$METRICS_FILE")
+    check_log=$(canonical_for_check "$LOG_FILE")
+    check_lock=$(canonical_for_check "$LOCK_FILE")
+    if same_artifact "$check_status" "$check_log" || same_artifact "$check_status" "$check_lock" || \
+       same_artifact "$check_metrics" "$check_log" || same_artifact "$check_metrics" "$check_lock" || \
+       same_artifact "$check_status" "$check_metrics"; then
+        echo "[FATAL] STATUS_FILE and METRICS_FILE must differ from LOG_FILE, LOCK_FILE and each other" >&2
+        exit 1
+    fi
+    command -v python3 >/dev/null 2>&1 || { echo "[FATAL] python3 is required for --serve-status" >&2; exit 1; }
+    export CU_STATUS_TOKEN="$STATUS_TOKEN"
+    exec python3 -I - "$STATUS_FILE" "$METRICS_FILE" "$SERVE_STATUS" <<'PYTHON'
+import hmac
+import os
+import socket
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+status_file, metrics_file, address = sys.argv[1:4]
+token = os.environ.get('CU_STATUS_TOKEN', '')
+if address.startswith('['):
+    host, sep, rest = address[1:].partition(']')
+    if not sep or not rest.startswith(':'):
+        sys.exit('invalid --serve-status address (expected [IPv6]:PORT or HOST:PORT)')
+    host = host or '127.0.0.1'
+    port = rest[1:]
+elif ':' in address:
+    host, _, port = address.rpartition(':')
+    host = host or '127.0.0.1'
+else:
+    host, port = '127.0.0.1', address
+try:
+    port = int(port)
+    if not 0 < port < 65536:
+        raise ValueError
+except ValueError:
+    sys.exit('invalid --serve-status address (expected HOST:PORT or PORT)')
+
+
+def read_file(path):
+    try:
+        with open(path, 'rb') as handle:
+            return handle.read(), 200
+    except PermissionError:
+        return None, 403
+    except OSError:
+        return None, 404
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'container-updater'
+    timeout = 15
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send(self, code, body=b'', content_type='text/plain; charset=utf-8'):
+        self.send_response(code)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def authorized(self):
+        if not token:
+            return True
+        header = self.headers.get('Authorization', '')
+        if not header.startswith('Bearer '):
+            return False
+        return hmac.compare_digest(header[7:].encode('utf-8'), token.encode('utf-8'))
+
+    def do_GET(self):
+        path = self.path.split('?', 1)[0]
+        if path == '/healthz':
+            self.send(200, b'{"status":"ok"}\n', 'application/json')
+            return
+        if path not in ('/status', '/metrics'):
+            self.send(404, b'not found\n')
+            return
+        if not self.authorized():
+            self.send(401, b'unauthorized\n')
+            return
+        data, code = read_file(status_file if path == '/status' else metrics_file)
+        if data is None:
+            self.send(code, b'not available yet\n' if code == 404 else b'forbidden\n')
+            return
+        self.send(200, data, 'application/json' if path == '/status' else 'text/plain; version=0.0.4')
+
+
+server_class = ThreadingHTTPServer
+if ':' in host:
+    class IPv6Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+    server_class = IPv6Server
+try:
+    server = server_class((host, port), Handler)
+except OSError as exc:
+    sys.exit('cannot bind %s: %s' % (address, exc))
+try:
+    server.serve_forever()
+except KeyboardInterrupt:
+    pass
+PYTHON
+fi
 DRY_RUN="${DRY_RUN:-false}"
 PRUNE_IMAGES="${PRUNE_IMAGES:-false}"
 VERBOSE="${VERBOSE:-true}"
@@ -320,7 +462,11 @@ STACK_TIMEOUT="${STACK_TIMEOUT:-1800}"
 LOCK_STALE_SECONDS="${LOCK_STALE_SECONDS:-0}"
 SELF_UPDATE="${SELF_UPDATE:-false}"
 GITHUB_REPO="${GITHUB_REPO:-ricanwarfare/container-updater}"
-for key in DRY_RUN PRUNE_IMAGES VERBOSE AUTOSTART RUN_HOOKS SELF_UPDATE; do
+SIGNATURE_POLICY_FILE="${SIGNATURE_POLICY_FILE:-}"
+SIGNATURE_REQUIRE="${SIGNATURE_REQUIRE:-false}"
+COSIGN_BIN="${COSIGN_BIN:-}"
+STATUS_TOKEN="${STATUS_TOKEN:-}"
+for key in DRY_RUN PRUNE_IMAGES VERBOSE AUTOSTART RUN_HOOKS SELF_UPDATE SIGNATURE_REQUIRE; do
     if [[ ${!key} != true && ${!key} != false ]]; then
         echo "[FATAL] $key must be true or false" >&2
         exit 1
@@ -417,9 +563,91 @@ fi
 if [ -n "${NOTIFY_FAILURE_WEBHOOK:-}${NOTIFY_SUCCESS_WEBHOOK:-}" ]; then
     command -v curl >/dev/null || { echo "[FATAL] curl is required for webhooks" >&2; exit 1; }
 fi
-mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$LOCK_FILE")"
+SIG_GLOBS=()
+SIG_MODES=()
+SIG_ARGS=()
+SIG_ENFORCE=false
+COSIGN_RESOLVED=""
+if [ "$SIGNATURE_REQUIRE" = true ] && [ -z "$SIGNATURE_POLICY_FILE" ]; then
+    echo "[FATAL] SIGNATURE_REQUIRE=true requires SIGNATURE_POLICY_FILE" >&2
+    exit 1
+fi
+if [ -n "$SIGNATURE_POLICY_FILE" ]; then
+    if [ ! -f "$SIGNATURE_POLICY_FILE" ] || [ ! -r "$SIGNATURE_POLICY_FILE" ]; then
+        echo "[FATAL] SIGNATURE_POLICY_FILE '$SIGNATURE_POLICY_FILE' is not a readable file" >&2
+        exit 1
+    fi
+    SIGNATURE_POLICY_FILE="$(cd "$(dirname "$SIGNATURE_POLICY_FILE")" && pwd)/$(basename "$SIGNATURE_POLICY_FILE")"
+    sig_line_no=0
+    while IFS= read -r sig_line || [ -n "$sig_line" ]; do
+        sig_line_no=$((sig_line_no + 1))
+        sig_line=${sig_line%$'\r'}
+        sig_trimmed=${sig_line#"${sig_line%%[![:space:]]*}"}
+        sig_trimmed=${sig_trimmed%"${sig_trimmed##*[![:space:]]}"}
+        [ -z "$sig_trimmed" ] && continue
+        [[ $sig_trimmed == \#* ]] && continue
+        read -r sig_glob sig_mode sig_rest <<< "$sig_trimmed"
+        if [ -z "${sig_glob:-}" ] || [ -z "${sig_mode:-}" ] || [ -z "${sig_rest:-}" ]; then
+            echo "[FATAL] SIGNATURE_POLICY_FILE line $sig_line_no must be: <image-glob> <enforce|warn> <cosign verify args>" >&2
+            exit 1
+        fi
+        case "$sig_mode" in
+            enforce|warn) ;;
+            *) echo "[FATAL] SIGNATURE_POLICY_FILE line $sig_line_no has invalid mode '$sig_mode' (expected enforce or warn)" >&2; exit 1 ;;
+        esac
+        SIG_GLOBS+=("$sig_glob")
+        SIG_MODES+=("$sig_mode")
+        SIG_ARGS+=("$sig_rest")
+        if [ "$sig_mode" = enforce ]; then SIG_ENFORCE=true; fi
+    done < "$SIGNATURE_POLICY_FILE"
+    if (( ${#SIG_GLOBS[@]} == 0 )); then
+        echo "[FATAL] SIGNATURE_POLICY_FILE '$SIGNATURE_POLICY_FILE' has no rules" >&2
+        exit 1
+    fi
+fi
+if [ -n "$SIGNATURE_POLICY_FILE" ]; then
+    if [ -n "$COSIGN_BIN" ]; then
+        if resolved=$(command -v "$COSIGN_BIN" 2>/dev/null) && [ -f "$resolved" ] && [ -x "$resolved" ]; then
+            case "$resolved" in
+                /*) COSIGN_RESOLVED="$resolved" ;;
+                */*) COSIGN_RESOLVED="$(cd "$(dirname "$resolved")" && pwd)/$(basename "$resolved")" ;;
+                *) COSIGN_RESOLVED="$PWD/$resolved" ;;
+            esac
+        else
+            echo "[FATAL] COSIGN_BIN '$COSIGN_BIN' is not an executable file" >&2
+            exit 1
+        fi
+    elif resolved=$(command -v cosign 2>/dev/null) && [ -f "$resolved" ] && [ -x "$resolved" ]; then
+        case "$resolved" in
+            /*) COSIGN_RESOLVED="$resolved" ;;
+            */*) COSIGN_RESOLVED="$(cd "$(dirname "$resolved")" && pwd)/$(basename "$resolved")" ;;
+            *) COSIGN_RESOLVED="$PWD/$resolved" ;;
+        esac
+    fi
+    if [ -z "$COSIGN_RESOLVED" ] && { [ "$SIGNATURE_REQUIRE" = true ] || [ "$SIG_ENFORCE" = true ]; }; then
+        echo "[FATAL] cosign is required for signature enforcement; install cosign or set COSIGN_BIN" >&2
+        exit 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "[FATAL] python3 is required for image signature verification" >&2
+        exit 1
+    fi
+fi
+mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$LOCK_FILE")" "$(dirname "$STATUS_FILE")" "$(dirname "$METRICS_FILE")"
 LOG_FILE="$(cd "$(dirname "$LOG_FILE")" && pwd)/$(basename "$LOG_FILE")"
 LOCK_FILE="$(cd "$(dirname "$LOCK_FILE")" && pwd)/$(basename "$LOCK_FILE")"
+STATUS_FILE="$(cd "$(dirname "$STATUS_FILE")" && pwd)/$(basename "$STATUS_FILE")"
+METRICS_FILE="$(cd "$(dirname "$METRICS_FILE")" && pwd)/$(basename "$METRICS_FILE")"
+for artifact in "$STATUS_FILE" "$METRICS_FILE"; do
+    if [ "$artifact" = "$LOG_FILE" ] || [ "$artifact" = "$LOCK_FILE" ] || [ "$artifact" -ef "$LOG_FILE" ] || [ "$artifact" -ef "$LOCK_FILE" ]; then
+        echo "[FATAL] STATUS_FILE and METRICS_FILE must differ from LOG_FILE and LOCK_FILE" >&2
+        exit 1
+    fi
+done
+if [ "$STATUS_FILE" = "$METRICS_FILE" ] || [ "$STATUS_FILE" -ef "$METRICS_FILE" ]; then
+    echo "[FATAL] STATUS_FILE and METRICS_FILE must be different files" >&2
+    exit 1
+fi
 if [ "$LOG_FILE" = "$LOCK_FILE" ] || [ "$LOG_FILE" -ef "$LOCK_FILE" ]; then
     echo "[FATAL] LOG_FILE and LOCK_FILE must be different files" >&2
     exit 1
@@ -463,8 +691,6 @@ fi
 # Refresh metadata for this holder without replacing/unlinking the locked inode.
 : > "$LOCK_FILE"
 printf '%s %s\n' "$$" "$(date +%s)" >&9
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 if (( LOG_MAX_SIZE_KB > 0 )) && [ -f "$LOG_FILE" ]; then
     LOG_SIZE=$(wc -c < "$LOG_FILE")
@@ -535,6 +761,9 @@ UPDATED_COUNT=0
 SKIPPED_COUNT=0
 PLANNED_COUNT=0
 FAILURES=0
+SIGNATURE_FAILURES=0
+FAILURE_MESSAGES=()
+DOCKER_DIRS=()
 # Bound a Docker/recreate call so one wedged socket call cannot strand this run
 # (and its lock) for days. Exit 124 from timeout means the cap was hit.
 LAST_BOUNDED_RC=0
@@ -571,6 +800,7 @@ timeout_hint() {
 fail() {
     local service="$1" error="$2" payload message
     FAILURES=$((FAILURES + 1))
+    FAILURE_MESSAGES+=("$service: $error")
     log_msg "[ERROR] $service: $error"
     if [ -n "${NOTIFY_FAILURE_WEBHOOK:-}" ] && [ "$DRY_RUN" = false ]; then
         message=$(json_string "Docker Updater Failure: $service - $error")
@@ -578,6 +808,241 @@ fail() {
         send_webhook "$NOTIFY_FAILURE_WEBHOOK" "$payload"
     fi
 }
+normalize_repo() {
+    local repo="$1"
+    repo=${repo#docker.io/}
+    repo=${repo#index.docker.io/}
+    repo=${repo#registry-1.docker.io/}
+    repo=${repo#library/}
+    printf '%s' "$repo"
+}
+verify_one_image() {
+    local image="$1" i matched=-1 mode digest line repo
+    local -a args=()
+    for i in "${!SIG_GLOBS[@]}"; do
+        # shellcheck disable=SC2053
+        if [[ $image == ${SIG_GLOBS[$i]} ]]; then matched=$i; break; fi
+    done
+    if (( matched < 0 )); then
+        if [ "$SIGNATURE_REQUIRE" = true ]; then
+            SIGNATURE_FAILURES=$((SIGNATURE_FAILURES + 1))
+            fail "$image" "No signature policy rule matches this image"
+            return 1
+        fi
+        log_msg "Signature policy: no rule for $image; allowed"
+        return 0
+    fi
+    mode="${SIG_MODES[$matched]}"
+    read -r -a args <<< "${SIG_ARGS[$matched]}"
+    if [ -z "$COSIGN_RESOLVED" ]; then
+        SIGNATURE_FAILURES=$((SIGNATURE_FAILURES + 1))
+        if [ "$mode" = enforce ]; then
+            fail "$image" "Signature verification failed: cosign is not installed"
+            return 1
+        fi
+        log_msg "[WARNING] Signature verification skipped for $image: cosign is not installed (warn mode)"
+        return 0
+    fi
+    repo=${image%@*}
+    if [[ ${repo##*/} == *:* ]]; then repo=${repo%:*}; fi
+    repo=$(normalize_repo "$repo")
+    digest=""
+    while IFS= read -r line; do
+        if [[ $line =~ ^(.+)@sha256:[0-9a-f]{64}$ ]] && [ "$(normalize_repo "${BASH_REMATCH[1]}")" = "$repo" ]; then
+            digest="$line"
+            break
+        fi
+    done < <(bounded "$DOCKER_BIN" image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" 2>/dev/null || true)
+    if [ -z "$digest" ]; then
+        SIGNATURE_FAILURES=$((SIGNATURE_FAILURES + 1))
+        if [ "$mode" = enforce ]; then
+            fail "$image" "Signature verification failed: no registry digest available"
+            return 1
+        fi
+        log_msg "[WARNING] Signature verification skipped for $image: no registry digest (warn mode)"
+        return 0
+    fi
+    if bounded "$COSIGN_RESOLVED" verify "${args[@]}" "$digest" >> "$LOG_FILE" 2>&1; then
+        log_msg "Signature verified: $image"
+        return 0
+    fi
+    SIGNATURE_FAILURES=$((SIGNATURE_FAILURES + 1))
+    if [ "$mode" = enforce ]; then
+        fail "$image" "Signature verification failed"
+        return 1
+    fi
+    log_msg "[WARNING] Signature verification failed for $image; continuing (warn mode)"
+    return 0
+}
+verify_active_images() {
+    if [ -z "$SIGNATURE_POLICY_FILE" ]; then return 0; fi
+    if [ "$DRY_RUN" = true ]; then
+        log_msg "[DRY RUN] Would verify image signatures for: ${RUNNING_SERVICES[*]}"
+        return 0
+    fi
+    local svc ref existing found config_output images_output failed=0
+    local -a images=()
+    if ! config_output=$(bounded "$DOCKER_BIN" compose config --format json 2>>"$LOG_FILE"); then
+        if [ "$SIGNATURE_REQUIRE" = true ] || [ "$SIG_ENFORCE" = true ]; then
+            fail "$DIR" "Signature check could not read the Compose configuration"
+            return 1
+        fi
+        log_msg "[WARNING] Signature check could not read the Compose configuration"
+        return 0
+    fi
+    if ! images_output=$(printf '%s' "$config_output" | python3 -I -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+active = set(sys.argv[1:])
+services = data.get("services") or {}
+seen = set()
+for name, service in services.items():
+    if name not in active:
+        continue
+    image = service.get("image") if isinstance(service, dict) else None
+    if not image:
+        print("__build__:" + name)
+    elif image not in seen:
+        seen.add(image)
+        print(image)
+' "${RUNNING_SERVICES[@]}" 2>>"$LOG_FILE"); then
+        if [ "$SIGNATURE_REQUIRE" = true ] || [ "$SIG_ENFORCE" = true ]; then
+            fail "$DIR" "Signature check could not resolve images for active services"
+            return 1
+        fi
+        log_msg "[WARNING] Signature check could not resolve images for active services"
+        return 0
+    fi
+    build_failed=false
+    while IFS= read -r ref; do
+        [ -z "$ref" ] && continue
+        if [[ $ref == __build__:* ]]; then
+            svc=${ref#__build__:}
+            if [ "$SIGNATURE_REQUIRE" = true ] || [ "$SIG_ENFORCE" = true ]; then
+                SIGNATURE_FAILURES=$((SIGNATURE_FAILURES + 1))
+                fail "$DIR" "Signature check: service $svc is built locally and cannot be verified"
+                build_failed=true
+            else
+                log_msg "[WARNING] Signature verification skipped for locally built service $svc (warn mode)"
+            fi
+            continue
+        fi
+        found=false
+        for existing in ${images[@]+"${images[@]}"}; do
+            if [ "$existing" = "$ref" ]; then found=true; break; fi
+        done
+        if [ "$found" = false ]; then images+=("$ref"); fi
+    done <<< "$images_output"
+    if [ "$build_failed" = true ]; then failed=1; fi
+    if (( ${#images[@]} == 0 )); then
+        if [ "$failed" = 1 ]; then return 1; fi
+        if [ "$SIGNATURE_REQUIRE" = true ] || [ "$SIG_ENFORCE" = true ]; then
+            fail "$DIR" "Signature check found no images for active services"
+            return 1
+        fi
+        return 0
+    fi
+    for ref in ${images[@]+"${images[@]}"}; do
+        if ! verify_one_image "$ref"; then failed=1; fi
+    done
+    return "$failed"
+}
+prom_escape() {
+    local value="$1"
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//$'\n'/ }
+    printf '%s' "$value"
+}
+write_status_files() {
+    if [ "$DRY_RUN" = true ]; then return 0; fi
+    local now host success=1 errors_json="" message escaped_host escaped_version tmp
+    now=$(date +%s)
+    host="${HOSTNAME:-$(uname -n)}"
+    escaped_host=$(prom_escape "$host")
+    escaped_version=$(prom_escape "$VERSION")
+    if (( FAILURES > 0 )); then success=0; fi
+    if [ -n "${STATUS_FILE:-}" ]; then
+        if (( ${#FAILURE_MESSAGES[@]} > 0 )); then
+            for message in "${FAILURE_MESSAGES[@]}"; do
+                if [ -n "$errors_json" ]; then errors_json+=","; fi
+                errors_json+=$(json_string "$message")
+            done
+        fi
+        tmp="${STATUS_FILE}.tmp.$$"
+        if { printf '{\n'
+            printf '  "host": %s,\n' "$(json_string "$host")"
+            printf '  "version": %s,\n' "$(json_string "$VERSION")"
+            printf '  "timestamp": %s,\n' "$now"
+            printf '  "duration_seconds": %s,\n' "$((SECONDS - START_TIME))"
+            printf '  "dry_run": false,\n'
+            printf '  "success": %s,\n' "$(if [ "$success" = 1 ]; then printf true; else printf false; fi)"
+            printf '  "stacks_total": %s,\n' "${#DOCKER_DIRS[@]}"
+            printf '  "stacks_updated": %s,\n' "$UPDATED_COUNT"
+            printf '  "stacks_skipped": %s,\n' "$SKIPPED_COUNT"
+            printf '  "stacks_planned": %s,\n' "$PLANNED_COUNT"
+            printf '  "failures": %s,\n' "$FAILURES"
+            printf '  "signature_failures": %s,\n' "$SIGNATURE_FAILURES"
+            printf '  "errors": [%s],\n' "$errors_json"
+            printf '  "log_file": %s\n' "$(json_string "$LOG_FILE")"
+            printf '}\n'; } > "$tmp" 2>/dev/null && mv -f "$tmp" "$STATUS_FILE" 2>/dev/null; then
+            :
+        else
+            rm -f "$tmp"
+            log_msg "[WARNING] Could not write status file $STATUS_FILE"
+        fi
+    fi
+    if [ -n "${METRICS_FILE:-}" ]; then
+        tmp="${METRICS_FILE}.tmp.$$"
+        if { printf '# HELP container_updater_last_run_timestamp_seconds Unix timestamp when the last run finished\n'
+            printf '# TYPE container_updater_last_run_timestamp_seconds gauge\n'
+            printf 'container_updater_last_run_timestamp_seconds{host="%s"} %s\n' "$escaped_host" "$now"
+            printf '# HELP container_updater_last_run_duration_seconds Duration of the last run in seconds\n'
+            printf '# TYPE container_updater_last_run_duration_seconds gauge\n'
+            printf 'container_updater_last_run_duration_seconds{host="%s"} %s\n' "$escaped_host" "$((SECONDS - START_TIME))"
+            printf '# HELP container_updater_last_run_success Whether the last run finished with zero failures (1) or not (0)\n'
+            printf '# TYPE container_updater_last_run_success gauge\n'
+            printf 'container_updater_last_run_success{host="%s"} %s\n' "$escaped_host" "$success"
+            printf '# HELP container_updater_stacks_total Compose stacks discovered in the last run\n'
+            printf '# TYPE container_updater_stacks_total gauge\n'
+            printf 'container_updater_stacks_total{host="%s"} %s\n' "$escaped_host" "${#DOCKER_DIRS[@]}"
+            printf '# HELP container_updater_stacks_updated Stacks successfully updated in the last run\n'
+            printf '# TYPE container_updater_stacks_updated gauge\n'
+            printf 'container_updater_stacks_updated{host="%s"} %s\n' "$escaped_host" "$UPDATED_COUNT"
+            printf '# HELP container_updater_stacks_skipped Stacks skipped in the last run\n'
+            printf '# TYPE container_updater_stacks_skipped gauge\n'
+            printf 'container_updater_stacks_skipped{host="%s"} %s\n' "$escaped_host" "$SKIPPED_COUNT"
+            printf '# HELP container_updater_failures Failures recorded during the last run\n'
+            printf '# TYPE container_updater_failures gauge\n'
+            printf 'container_updater_failures{host="%s"} %s\n' "$escaped_host" "$FAILURES"
+            printf '# HELP container_updater_signature_verification_failures Signature verification failures in the last run\n'
+            printf '# TYPE container_updater_signature_verification_failures gauge\n'
+            printf 'container_updater_signature_verification_failures{host="%s"} %s\n' "$escaped_host" "$SIGNATURE_FAILURES"
+            printf '# HELP container_updater_info Updater build information\n'
+            printf '# TYPE container_updater_info gauge\n'
+            printf 'container_updater_info{version="%s",host="%s"} 1\n' "$escaped_version" "$escaped_host"; } > "$tmp" 2>/dev/null && mv -f "$tmp" "$METRICS_FILE" 2>/dev/null; then
+            :
+        else
+            rm -f "$tmp"
+            log_msg "[WARNING] Could not write metrics file $METRICS_FILE"
+        fi
+    fi
+}
+handle_interrupt() {
+    local code="$1" name="$2"
+    trap - INT TERM
+    FAILURES=$((FAILURES + 1))
+    FAILURE_MESSAGES+=("Updater: interrupted by $name")
+    write_status_files
+    exit "$code"
+}
+trap 'handle_interrupt 130 SIGINT' INT
+trap 'handle_interrupt 143 SIGTERM' TERM
 if [ "${_UPDATER_ALREADY_UPDATED:-0}" = "1" ]; then
     log_msg "Resumed execution after self-update to $VERSION"
 elif [ "$SELF_UPDATE" = true ]; then
@@ -594,10 +1059,12 @@ else
 fi
 if ! "$DOCKER_BIN" info >> "$LOG_FILE" 2>&1; then
     fail Docker 'Daemon is unavailable'
+    write_status_files
     exit 1
 fi
 if ! "$DOCKER_BIN" compose version >> "$LOG_FILE" 2>&1; then
     fail Docker 'Compose V2 is unavailable'
+    write_status_files
     exit 1
 fi
 
@@ -700,6 +1167,7 @@ for DIR in "${DOCKER_DIRS[@]}"; do
     if [ "$DRY_RUN" = true ]; then
         log_msg "[DRY RUN] In $DIR: compose pull --ignore-buildable ${RUNNING_SERVICES[*]}"
         log_msg "[DRY RUN] In $DIR: compose up -d --wait --wait-timeout $WAIT_TIMEOUT ${RUNNING_SERVICES[*]}"
+        verify_active_images
         run_hook ./post-update.sh
         PLANNED_COUNT=$((PLANNED_COUNT + 1))
         popd >/dev/null
@@ -719,6 +1187,9 @@ for DIR in "${DOCKER_DIRS[@]}"; do
     done
     if [ "$PULL_SUCCESS" = false ]; then
         fail "$DIR" "Failed to pull images after $PULL_RETRIES attempts$(timeout_hint)"
+    elif ! verify_active_images; then
+        popd >/dev/null
+        continue
     else
         log_msg "Recreating containers with health wait: ${RUNNING_SERVICES[*]}"
         UP_ERR_FILE=$(mktemp)
@@ -863,6 +1334,7 @@ else
     log_msg "Summary: ${#DOCKER_DIRS[@]} stacks, $UPDATED_COUNT updated, $SKIPPED_COUNT skipped, $PLANNED_COUNT planned, $FAILURES failure(s), ${DURATION}s"
     log_msg "Global Update finished: $FAILURES failure(s)"
 fi
+write_status_files
 if (( FAILURES > 0 )); then exit 1; fi
 if [ -n "${NOTIFY_SUCCESS_WEBHOOK:-}" ] && [ "$DRY_RUN" = false ]; then
     MESSAGE=$(json_string "Docker Updater Finished: $UPDATED_COUNT/${#DOCKER_DIRS[@]} updated, $SKIPPED_COUNT skipped (${DURATION}s)")

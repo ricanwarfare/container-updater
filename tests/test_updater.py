@@ -38,19 +38,35 @@ if args[:2] == ['compose', 'ps']:
     if status == 'exited':
         print('\n'.join(EXITED if quiet else (v[0] for v in EXITED.values())))
     elif status == 'running' and mode != 'empty':
-        print('web')
-        print('a warning on stderr', file=sys.stderr)
-    elif status == 'restarting' and mode == 'duplicates': print('web\nworker')
+        if quiet:
+            svc = args[-1] if args and not args[-1].startswith('-') and args[-1] != status else 'web'
+            print('cid-' + svc)
+        else:
+            print('web\nbuilt' if mode == 'build_only' else 'web')
+            print('a warning on stderr', file=sys.stderr)
+    elif status == 'restarting' and mode == 'duplicates':
+        print('cid-web\ncid-worker' if quiet else 'web\nworker')
     sys.exit(0)
 if args[0] == 'inspect':
     fmt = args[args.index('--format')+1]
     target = args[-1]
+    if '.Config.Image' in fmt:
+        print(os.environ.get('IMAGE_REF', 'example/app:latest'))
+        sys.exit(0)
     name, policy, label = EXITED.get(target, (target, 'always', '<no value>'))
     if mode == 'multiline_label' and target == 'cid-opted': label = 'true\njunk'
     if mode == 'trailing_newline_label' and target == 'cid-opted': label = 'true\n'
     print('/%s|%s|%s' % (name, policy, label) if '{{.Name}}' in fmt else '%s|%s' % (policy, label))
     sys.exit(0)
 if args[0] == 'start': sys.exit(1 if mode == 'start_fail' else 0)
+if args[:2] == ['compose', 'config'] and '--format' in args:
+    if mode == 'config_images_fail': sys.exit(1)
+    ref = os.environ.get('IMAGE_REF', 'example/app:latest')
+    services = {'web': {'image': ref}, 'worker': {'image': ref},
+                'db': {'image': 'postgres:16'}}
+    if mode == 'build_only': services['built'] = {'build': {'context': '.'}}
+    print(json.dumps({'services': services}))
+    sys.exit(0)
 if args[:2] == ['compose', 'pull']:
     counter = Path(os.environ['CALLS'] + '.counter')
     n = int(counter.read_text()) + 1 if counter.exists() else 1
@@ -73,6 +89,15 @@ if args[0] in ('container','image'):
     elif args[:2]==['image','ls']:
         print('\n'.join(ids[:stage-1]+[ids[-1]]))
     elif args[:2]==['image','inspect']:
+        if '--format' in args and 'RepoDigests' in args[args.index('--format')+1]:
+            if mode == 'local': sys.exit(0)
+            ref = os.environ.get('IMAGE_REF', 'example/app:latest')
+            repo = ref.split('@', 1)[0]
+            if ':' in repo.rsplit('/', 1)[-1]: repo = repo.rsplit(':', 1)[0]
+            for prefix in ('docker.io/', 'index.docker.io/', 'registry-1.docker.io/', 'library/'):
+                if repo.startswith(prefix): repo = repo[len(prefix):]
+            print('%s@sha256:%s' % (repo, 'd' * 64))
+            sys.exit(0)
         def image(i):
             tags=['example/app:latest'] if i==current else []
             if mode=='retag' and i==ids[0]: tags=['example/app:rollback']
@@ -875,6 +900,354 @@ sys.exit(0)
         result = self.run_updater(SELF_UPDATE='true', **env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(marker.exists())
+
+    # --- status/metrics ---
+
+    def write_policy(self, lines):
+        policy = self.root / 'signature-policy.conf'
+        policy.write_text('\n'.join(lines) + '\n')
+        return policy
+
+    def fake_cosign(self):
+        cosign = self.root / 'fake-cosign'
+        calls = self.root / 'cosign-calls'
+        cosign.write_text(
+            '#!/bin/bash\n'
+            f'printf "%s\\n" "$*" >> "{calls}"\n'
+            'exit "${COSIGN_RC:-0}"\n'
+        )
+        cosign.chmod(0o755)
+        return cosign, calls
+
+    def test_status_and_metrics_written(self):
+        result = self.run_updater()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status_path = self.root / 'logs/updater.status.json'
+        metrics_path = self.root / 'logs/updater.metrics.prom'
+        status = json.loads(status_path.read_text())
+        self.assertTrue(status['success'])
+        self.assertFalse(status['dry_run'])
+        self.assertEqual(status['stacks_total'], 1)
+        self.assertEqual(status['stacks_updated'], 1)
+        self.assertEqual(status['stacks_skipped'], 0)
+        self.assertEqual(status['failures'], 0)
+        self.assertEqual(status['signature_failures'], 0)
+        self.assertEqual(status['errors'], [])
+        self.assertEqual(status['host'], os.uname().nodename)
+        version = re.search(r'^VERSION="([^"]+)"', SCRIPT.read_text(), re.M).group(1)
+        self.assertEqual(status['version'], version)
+        metrics = metrics_path.read_text()
+        host = os.uname().nodename
+        self.assertIn(f'container_updater_last_run_success{{host="{host}"}} 1', metrics)
+        self.assertIn(f'container_updater_stacks_updated{{host="{host}"}} 1', metrics)
+        self.assertIn(f'container_updater_failures{{host="{host}"}} 0', metrics)
+        self.assertIn(f'container_updater_info{{version="{version}",host="{host}"}} 1', metrics)
+
+    def test_status_records_failures(self):
+        result = self.run_updater(MODE='up_fail')
+        self.assertEqual(result.returncode, 1)
+        status = json.loads((self.root / 'logs/updater.status.json').read_text())
+        self.assertFalse(status['success'])
+        self.assertEqual(status['failures'], 1)
+        self.assertTrue(any('Containers failed to start' in e for e in status['errors']))
+        metrics = (self.root / 'logs/updater.metrics.prom').read_text()
+        self.assertRegex(metrics, r'container_updater_last_run_success\{host="[^"]+"\} 0')
+        self.assertRegex(metrics, r'container_updater_failures\{host="[^"]+"\} 1')
+
+    def test_daemon_failure_writes_status(self):
+        result = self.run_updater(MODE='daemon_fail')
+        self.assertEqual(result.returncode, 1)
+        status = json.loads((self.root / 'logs/updater.status.json').read_text())
+        self.assertFalse(status['success'])
+        self.assertTrue(any('Daemon is unavailable' in e for e in status['errors']))
+
+    def test_dry_run_does_not_write_status_or_metrics(self):
+        result = self.run_updater(DRY_RUN='true')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / 'logs/updater.status.json').exists())
+        self.assertFalse((self.root / 'logs/updater.metrics.prom').exists())
+
+    def test_status_flag_prints_last_run_without_docker(self):
+        self.assertEqual(self.run_updater().returncode, 0)
+        before = len(self.calls())
+        result = self.run_updater(args=['--status'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = json.loads(result.stdout)
+        self.assertTrue(status['success'])
+        self.assertEqual(len(self.calls()), before)
+
+    def test_serve_status_endpoints(self):
+        import socket
+        import urllib.error
+        import urllib.request
+        self.assertEqual(self.run_updater().returncode, 0)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        proc = subprocess.Popen(
+            ['bash', str(self.root / 'updater.sh'), '--serve-status', f'127.0.0.1:{port}'],
+            env={**self.env, 'STATUS_TOKEN': 'test-token'}, cwd=self.root,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            base = f'http://127.0.0.1:{port}'
+            for _ in range(50):
+                try:
+                    with urllib.request.urlopen(base + '/healthz', timeout=1) as response:
+                        self.assertEqual(response.status, 200)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                self.fail('status server did not start')
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(base + '/status', timeout=2)
+            self.assertEqual(ctx.exception.code, 401)
+            ctx.exception.close()
+            request = urllib.request.Request(base + '/status',
+                                             headers={'Authorization': 'test-token'})
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(request, timeout=2)
+            self.assertEqual(ctx.exception.code, 401)
+            ctx.exception.close()
+            request = urllib.request.Request(base + '/status',
+                                             headers={'Authorization': 'Bearer test-token'})
+            with urllib.request.urlopen(request, timeout=2) as response:
+                status = json.loads(response.read())
+            self.assertTrue(status['success'])
+            request = urllib.request.Request(base + '/metrics',
+                                             headers={'Authorization': 'Bearer test-token'})
+            with urllib.request.urlopen(request, timeout=2) as response:
+                self.assertIn('container_updater_last_run_success', response.read().decode())
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+    def test_serve_status_without_token_allows_reads(self):
+        import socket
+        import urllib.request
+        self.assertEqual(self.run_updater().returncode, 0)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        env = {k: v for k, v in self.env.items() if k != 'STATUS_TOKEN'}
+        proc = subprocess.Popen(
+            ['bash', str(self.root / 'updater.sh'), '--serve-status', f'127.0.0.1:{port}'],
+            env=env, cwd=self.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            url = f'http://127.0.0.1:{port}/status'
+            for _ in range(50):
+                try:
+                    with urllib.request.urlopen(url, timeout=1) as response:
+                        status = json.loads(response.read())
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                self.fail('status server did not start')
+            self.assertTrue(status['success'])
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+    # --- image signature verification ---
+
+    def test_signature_verified_before_update(self):
+        policy = self.write_policy(['example/app:latest enforce --key /keys/cosign.pub'])
+        cosign, calls = self.fake_cosign()
+        result = self.run_updater(SIGNATURE_POLICY_FILE=str(policy), COSIGN_BIN=str(cosign))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        invoked = calls.read_text()
+        self.assertIn('verify --key /keys/cosign.pub example/app@sha256:', invoked)
+        self.assertEqual(len(self.calls(('compose', 'up'))), 1)
+        log = (self.root / 'logs/run.log').read_text()
+        self.assertIn('Signature verified: example/app:latest', log)
+        status = json.loads((self.root / 'logs/updater.status.json').read_text())
+        self.assertEqual(status['signature_failures'], 0)
+
+    def test_signature_enforcement_failure_blocks_update(self):
+        policy = self.write_policy(['example/app:latest enforce --key /keys/cosign.pub'])
+        cosign, _ = self.fake_cosign()
+        result = self.run_updater(SIGNATURE_POLICY_FILE=str(policy), COSIGN_BIN=str(cosign), COSIGN_RC='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(self.calls(('compose', 'up')))
+        log = (self.root / 'logs/run.log').read_text()
+        self.assertIn('Signature verification failed', log)
+        self.assertNotIn('Recreating containers', log)
+        status = json.loads((self.root / 'logs/updater.status.json').read_text())
+        self.assertEqual(status['signature_failures'], 1)
+        self.assertEqual(status['failures'], 1)
+        metrics = (self.root / 'logs/updater.metrics.prom').read_text()
+        self.assertRegex(metrics, r'container_updater_signature_verification_failures\{host="[^"]+"\} 1')
+
+    def test_signature_warn_mode_continues_after_failure(self):
+        policy = self.write_policy(['example/* warn --key /keys/cosign.pub'])
+        cosign, _ = self.fake_cosign()
+        result = self.run_updater(SIGNATURE_POLICY_FILE=str(policy), COSIGN_BIN=str(cosign), COSIGN_RC='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.calls(('compose', 'up'))), 1)
+        log = (self.root / 'logs/run.log').read_text()
+        self.assertIn('[WARNING] Signature verification failed for example/app:latest', log)
+        status = json.loads((self.root / 'logs/updater.status.json').read_text())
+        self.assertEqual(status['signature_failures'], 1)
+        self.assertTrue(status['success'])
+
+    def test_signature_require_rejects_unmatched_image(self):
+        policy = self.write_policy(['other/* warn --key /keys/cosign.pub'])
+        cosign, _ = self.fake_cosign()
+        result = self.run_updater(SIGNATURE_POLICY_FILE=str(policy), COSIGN_BIN=str(cosign),
+                                  SIGNATURE_REQUIRE='true')
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(self.calls(('compose', 'up')))
+        log = (self.root / 'logs/run.log').read_text()
+        self.assertIn('No signature policy rule matches this image', log)
+
+    def test_signature_unmatched_image_allowed_without_require(self):
+        policy = self.write_policy(['other/* warn --key /keys/cosign.pub'])
+        cosign, calls = self.fake_cosign()
+        result = self.run_updater(SIGNATURE_POLICY_FILE=str(policy), COSIGN_BIN=str(cosign))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.calls(('compose', 'up'))), 1)
+        self.assertFalse(calls.exists())
+        self.assertIn('no rule for example/app:latest; allowed', (self.root / 'logs/run.log').read_text())
+
+    def test_signature_policy_validation_fails_before_docker(self):
+        cases = [
+            (['example/app:latest enforce'], 'line 1 must be'),
+            (['example/app:latest bogus --key /keys/cosign.pub'], "invalid mode 'bogus'"),
+        ]
+        for lines, expected in cases:
+            with self.subTest(lines=lines):
+                policy = self.write_policy(lines)
+                result = self.run_updater(SIGNATURE_POLICY_FILE=str(policy),
+                                          COSIGN_BIN=str(self.fake_cosign()[0]))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(expected, result.stderr)
+                self.assertFalse(self.calls())
+
+    def test_signature_missing_policy_file_is_fatal(self):
+        result = self.run_updater(SIGNATURE_POLICY_FILE=str(self.root / 'missing-policy'))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('SIGNATURE_POLICY_FILE', result.stderr)
+        self.assertFalse(self.calls())
+
+    def test_signature_require_without_policy_is_fatal(self):
+        result = self.run_updater(SIGNATURE_REQUIRE='true')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('SIGNATURE_REQUIRE=true requires SIGNATURE_POLICY_FILE', result.stderr)
+        self.assertFalse(self.calls())
+
+    def test_signature_enforce_without_cosign_is_fatal(self):
+        policy = self.write_policy(['example/app:latest enforce --key /keys/cosign.pub'])
+        result = self.run_updater(SIGNATURE_POLICY_FILE=str(policy),
+                                  COSIGN_BIN=str(self.root / 'no-cosign'))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('COSIGN_BIN', result.stderr)
+        self.assertFalse(self.calls())
+
+    def test_signature_not_checked_when_pull_fails(self):
+        policy = self.write_policy(['example/app:latest enforce --key /keys/cosign.pub'])
+        cosign, calls = self.fake_cosign()
+        result = self.run_updater(MODE='pull_fail', PULL_RETRIES='1',
+                                  SIGNATURE_POLICY_FILE=str(policy), COSIGN_BIN=str(cosign))
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(calls.exists())
+
+    def test_no_signature_disables_require_and_bad_cosign(self):
+        policy = self.write_policy(['example/app:latest enforce --key /keys/cosign.pub'])
+        result = self.run_updater(args=['--no-signature'], SIGNATURE_POLICY_FILE=str(policy),
+                                  SIGNATURE_REQUIRE='true', COSIGN_BIN='/no/such/cosign')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.calls(('compose', 'up'))), 1)
+
+    def test_signature_digest_resolution_normalizes_reference(self):
+        for image_ref, glob in [
+            ('docker.io/library/alpine:3.20', 'docker.io/library/*'),
+            ('docker.io/ns/app:1', 'docker.io/ns/*'),
+            ('ghcr.io/ns/app@sha256:' + 'a' * 64, 'ghcr.io/ns/*'),
+            ('localhost:5000/ns/app:1', 'localhost:5000/ns/*'),
+        ]:
+            with self.subTest(image_ref=image_ref):
+                before_ups = len(self.calls(('compose', 'up')))
+                policy = self.write_policy([f'{glob} enforce --key /keys/cosign.pub'])
+                cosign, calls = self.fake_cosign()
+                result = self.run_updater(SIGNATURE_POLICY_FILE=str(policy),
+                                          COSIGN_BIN=str(cosign), IMAGE_REF=image_ref)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                invoked = calls.read_text()
+                self.assertIn('verify --key /keys/cosign.pub ', invoked)
+                self.assertEqual(len(self.calls(('compose', 'up'))), before_ups + 1)
+
+    def test_signature_uses_compose_config_images(self):
+        policy = self.write_policy(['app:2 enforce --key /keys/cosign.pub'])
+        cosign, calls = self.fake_cosign()
+        result = self.run_updater(SIGNATURE_POLICY_FILE=str(policy),
+                                  COSIGN_BIN=str(cosign), IMAGE_REF='app:2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.calls(('compose', 'config')))
+        self.assertIn('app@sha256:', calls.read_text())
+
+    def test_signature_config_failure_is_fail_closed(self):
+        policy = self.write_policy(['example/app:latest enforce --key /keys/cosign.pub'])
+        cosign, calls = self.fake_cosign()
+        result = self.run_updater(MODE='config_images_fail', SIGNATURE_POLICY_FILE=str(policy),
+                                  COSIGN_BIN=str(cosign))
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(self.calls(('compose', 'up')))
+        self.assertFalse(calls.exists())
+        self.assertIn('could not read the Compose configuration', (self.root / 'logs/run.log').read_text())
+
+    def test_relative_cosign_path_works_after_pushd(self):
+        policy = self.write_policy(['example/app:latest enforce --key /keys/cosign.pub'])
+        bindir = self.root / 'bin'
+        bindir.mkdir()
+        cosign = bindir / 'cosign'
+        calls = self.root / 'cosign-calls'
+        cosign.write_text(f'#!/bin/bash\nprintf "%s\\n" "$*" >> "{calls}"\nexit 0\n')
+        cosign.chmod(0o755)
+        result = self.run_updater(SIGNATURE_POLICY_FILE=str(policy), COSIGN_BIN='bin/cosign')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('verify --key /keys/cosign.pub', calls.read_text())
+
+    def test_signature_policy_without_rules_is_fatal(self):
+        policy = self.write_policy(['# only a comment', ''])
+        result = self.run_updater(SIGNATURE_POLICY_FILE=str(policy),
+                                  COSIGN_BIN=str(self.fake_cosign()[0]))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('has no rules', result.stderr)
+        self.assertFalse(self.calls())
+
+    def test_signature_ignores_inactive_dependency_images(self):
+        policy = self.write_policy(['example/* warn --key /keys/cosign.pub'])
+        cosign, calls = self.fake_cosign()
+        result = self.run_updater(SIGNATURE_POLICY_FILE=str(policy), COSIGN_BIN=str(cosign),
+                                  SIGNATURE_REQUIRE='true')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.calls(('compose', 'up'))), 1)
+        invoked = calls.read_text()
+        self.assertIn('example/app@sha256:', invoked)
+        self.assertNotIn('postgres', invoked)
+
+    def test_signature_build_only_service_enforce_fails(self):
+        policy = self.write_policy(['example/* warn --key /keys/cosign.pub'])
+        cosign, _ = self.fake_cosign()
+        result = self.run_updater(MODE='build_only', SIGNATURE_POLICY_FILE=str(policy),
+                                  COSIGN_BIN=str(cosign), SIGNATURE_REQUIRE='true')
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(self.calls(('compose', 'up')))
+        log = (self.root / 'logs/run.log').read_text()
+        self.assertIn('built locally and cannot be verified', log)
+        status = json.loads((self.root / 'logs/updater.status.json').read_text())
+        self.assertEqual(status['signature_failures'], 1)
+
+    def test_signature_build_only_service_warn_skips(self):
+        policy = self.write_policy(['example/* warn --key /keys/cosign.pub'])
+        cosign, _ = self.fake_cosign()
+        result = self.run_updater(MODE='build_only', SIGNATURE_POLICY_FILE=str(policy),
+                                  COSIGN_BIN=str(cosign))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.calls(('compose', 'up'))), 1)
+        self.assertIn('Signature verification skipped for locally built service built',
+                      (self.root / 'logs/run.log').read_text())
 
 
 if __name__ == '__main__':

@@ -7,7 +7,7 @@ A Bash utility that discovers Docker Compose stacks in the immediate subdirector
 - Linux with Bash 4.3+, `flock` (util-linux), and standard utilities (`gzip` for compressed log rotation).
 - Docker with access to its daemon, and the Compose V2 plugin supporting `up --wait --wait-timeout`.
 - `curl` if failure webhooks are enabled.
-- Python 3.8+ for guarded image pruning and regression tests.
+- Python 3.8+ for guarded image pruning, signature verification, and regression tests.
 
 ## Setup
 
@@ -30,7 +30,7 @@ Relative paths resolve from the directory where the updater is invoked. Use abso
 
 ## CLI options and stack hooks
 
-Use `--help` for all options: `--dry-run` (`-d`), `--verbose` (`-v`), `--quiet` / `--no-verbose` (`-q`), `--base-dir DIR` (`-b`), `--exclude DIRS` (`-e`), `--prune` (`-p`), `--no-prune`, `--no-autostart`, `--wait-timeout SEC`, `--stack-timeout SEC`, `--no-hooks`, `--self-update` (`-u`), `--auto-update`, `--no-auto-update`, and `--version`.
+Use `--help` for all options: `--dry-run` (`-d`), `--verbose` (`-v`), `--quiet` / `--no-verbose` (`-q`), `--base-dir DIR` (`-b`), `--exclude DIRS` (`-e`), `--prune` (`-p`), `--no-prune`, `--no-autostart`, `--wait-timeout SEC`, `--stack-timeout SEC`, `--no-hooks`, `--signature-policy FILE`, `--no-signature`, `--require-signature`, `--status`, `--serve-status ADDR`, `--self-update` (`-u`), `--auto-update`, `--no-auto-update`, and `--version`.
 
 A `.updaterignore` file inside a stack directory excludes it from updates and autostart. With `RUN_HOOKS=true` (default), trusted `pre-update.sh` and `post-update.sh` files run inside each active stack (executed directly if marked executable, or via Bash otherwise). Context variables `STACK_NAME`, `STACK_DIR`, and `ACTIVE_SERVICES` are exported for hook scripts. A failed pre-hook skips its update; a failed post-hook marks the run failed. Dry runs only log hooks and end with an explicit `[DRY RUN] Inspection finished` status, never `Global Update finished`. Disable them with `--no-hooks` or `RUN_HOOKS=false`.
 
@@ -61,6 +61,12 @@ A `.updaterignore` file inside a stack directory excludes it from updates and au
 | `NOTIFY_SUCCESS_WEBHOOK` | empty | Optional successful-run summary endpoint |
 | `RUN_HOOKS` | `true` | Run trusted pre/post-update scripts |
 | `COMPOSE_WAIT_TIMEOUT` | unset | Legacy alias used when `WAIT_TIMEOUT` is unset |
+| `SIGNATURE_POLICY_FILE` | empty | cosign verification policy file; empty disables verification |
+| `SIGNATURE_REQUIRE` | `false` | Refuse images not matched by any rule (requires a policy file) |
+| `COSIGN_BIN` | autodetected | cosign executable used for verification |
+| `STATUS_FILE` | next to `LOG_FILE` (`updater.status.json`) | Atomic JSON summary of the last non-dry run |
+| `METRICS_FILE` | next to `LOG_FILE` (`updater.metrics.prom`) | Prometheus textfile metrics for the last non-dry run |
+| `STATUS_TOKEN` | empty | Optional bearer token for `--serve-status` `/status` and `/metrics` |
 
 Booleans accept exactly `true` or `false`. `--wait-timeout 0` or a zero timeout setting selects the bounded 300-second default. Numeric settings accept nonnegative integers of up to nine digits, with no leading zeros; `COMPOSE_PARALLEL_LIMIT` must be positive. Dry runs still create logs and acquire locks, and may rotate an existing log.
 
@@ -135,6 +141,33 @@ On systems like Synology DSM, Task Scheduler executes scheduled user-defined scr
 `flock` releases the lock automatically after the updater and its child commands exit, including crashes. The lock file remains on disk; its presence does not mean a run is active. Never delete it during a run. All invocations must use the same lock path to serialize access.
 
 When upgrading from the previous PID/directory lock implementation, let old runs finish before launching the new version. Old `.lock.d` directories are ignored by the new version; mixed old/new script versions do not share a locking protocol.
+
+## Image signature verification
+
+Signature verification is opt-in and runs **after a successful pull, before recreating containers**, so an image that fails policy never replaces a running container. It uses [cosign](https://docs.sigstore.dev/cosign/) (`cosign verify`), which must be on `PATH` or pointed to by `COSIGN_BIN`. Any `enforce` rule (or `SIGNATURE_REQUIRE=true`) without cosign available aborts the run before touching Docker.
+
+Set `SIGNATURE_POLICY_FILE` (or `--signature-policy FILE`) to a text file with one rule per line:
+
+```
+# <image-glob> <enforce|warn> <cosign verify arguments...>
+ghcr.io/example/* enforce --certificate-identity-regexp ^https://github\\.com/example/.* --certificate-oidc-issuer https://token.actions.githubusercontent.com
+lscr.io/linuxserver/* warn --key /etc/container-updater/cosign.pub
+```
+
+- The first rule whose glob matches the image reference applies (Bash wildcards: `*` and `?`; matching is against the image string as written in Compose).
+- `enforce` fails the stack and skips its update; `warn` logs a warning and continues. Verification is run against the freshly pulled digest (`repo@sha256:...`), not the mutable tag.
+- Images matching no rule are allowed unless `SIGNATURE_REQUIRE=true`, which rejects them. Locally built images without a registry digest are rejected when matched by an `enforce` rule and logged as skipped in `warn` mode. Services that define only `build:` (no `image:`) have no registry digest: `enforce`/`SIGNATURE_REQUIRE=true` fails the stack, `warn` logs and skips them.
+- Arguments after the mode are split on whitespace and passed verbatim to `cosign verify`; do not use shell-style quoting or spaces inside an argument.
+- A missing policy file, malformed line, or invalid mode is fatal at startup. `--no-signature` disables verification for one run.
+
+## Status, metrics and HTTP API
+
+Every non-dry run atomically writes two files next to `LOG_FILE` (override with `STATUS_FILE` / `METRICS_FILE`):
+
+- `updater.status.json`: host, version, timestamp, duration, success, stack counts, failure count, signature failure count, error messages, and log path. Read it with `./updater.sh --status` (prints the JSON without touching Docker).
+- `updater.metrics.prom`: Prometheus textfile metrics — `container_updater_last_run_timestamp_seconds`, `container_updater_last_run_duration_seconds`, `container_updater_last_run_success`, `container_updater_stacks_total/updated/skipped`, `container_updater_failures`, `container_updater_signature_verification_failures`, and `container_updater_info{version,host}`. Dry runs leave both files untouched.
+
+`./updater.sh --serve-status 127.0.0.1:8090` runs a foreground read-only HTTP server: `GET /healthz` (always 200 JSON), `GET /status` (the JSON file), and `GET /metrics` (Prometheus text). It binds loopback by default; pass `HOST:PORT` for LAN access. Setting `STATUS_TOKEN` requires `Authorization: Bearer <token>` on `/status` and `/metrics`. It serves files as-is, has no TLS, and is a separate long-lived process (use a systemd unit or your process manager); the scheduled updater itself remains a one-shot run.
 
 ## Scheduling and logs
 
